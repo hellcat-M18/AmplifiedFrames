@@ -20,13 +20,15 @@ Steam Link、ALVR、有線接続の HMD には対応していません。
 
 ## 使い方
 
-1. SteamVR を終了し、`AmplifiedFrames.exe` を起動します。
-2. Main タブ上部の **Enable Driver** を押します。
-3. SteamVR を起動します。Frame Generation と Upscaling はそれぞれ GUI で切り替えられます。
+1. zip を好きな場所に展開します（後で動かさないフォルダにしてください）。
+2. `AmplifiedFrames.exe` を起動します。SteamVR へのドライバ登録は自動で済みます。
+3. SteamVR を起動します。すでに動いていた場合は再起動してください。Frame Generation と Upscaling はそれぞれ GUI で切り替えられます。
+
+新しい版を別のフォルダに展開したときも、新しいほうの `AmplifiedFrames.exe` を起動すれば登録先が切り替わります。
 
 ### 元に戻す
 
-GUI でドライバを無効にして SteamVR を再起動します。登録先は `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` で、初回の変更前の内容が同じ場所の `openvrpaths.vrpath.af_backup` に残ります。GUI が開けないときは、この JSON の `external_drivers` から `driver_amplified_frames` の行を消してください。
+GUI の Options タブで **Disable** を押し、SteamVR を再起動します。一度無効にすると、**Enable Driver** を押すまで自動では有効になりません。フォルダを削除するときも、先に Disable を押してください。登録先は `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` で、初回の変更前の内容が同じ場所の `openvrpaths.vrpath.af_backup` に残ります。GUI が開けないときは、この JSON の `external_drivers` から `driver_amplified_frames` の行を消してください。
 
 ## モデル
 

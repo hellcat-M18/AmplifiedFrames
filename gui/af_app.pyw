@@ -56,6 +56,7 @@ APP_KEY = "amplified.frames.app"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 ICON_PATH = ASSETS_DIR / "af_logo.ico"
 LAUNCHER_EXE = ROOT / "AmplifiedFrames.exe"
+DRIVER_DISABLED_TEXT = "SteamVR proxy driver is currently disabled."
 VRMANIFEST_PATH = (ROOT / "appmanifest.vrmanifest") if LAUNCHER_EXE.exists() else (AF_DIR / "amplified_frames.vrmanifest")
 
 # ---------------------------------------------------------------------------
@@ -693,6 +694,30 @@ def switch_driver_registration(enable_proxy: bool) -> tuple[bool, str]:
     return get_driver_registration_state()
 
 
+def auto_register_driver(cfg: dict) -> tuple[str, str]:
+    """Registers the driver of the packaged app when the user starts AmplifiedFrames.exe, so that no setup step is left.
+    Returns ("registered" | "unchanged" | "blocked", message). Left alone: a repo checkout (no exe next to gui/), a
+    start by SteamVR itself, a user who pressed Disable, and a package inside a build tree whose dist/ driver is the
+    registered one. Another copy (an older version in another folder) is replaced by this one."""
+    if not LAUNCHER_EXE.exists() or "--autolaunched" in sys.argv or cfg.get("driver_opt_out"):
+        return "unchanged", ""
+    if not OPENVR_PATHS.exists():
+        return "blocked", "SteamVR was not found. Start SteamVR once, then start this app again."
+    if not REAL_VD_DRIVER_DIR.exists():
+        return "blocked", "Virtual Desktop Streamer was not found. Install it, then start this app again."
+    try:
+        data = json.loads(OPENVR_PATHS.read_text(encoding="utf-8"))
+        ours = [norm_path_str(x) for x in (data.get("external_drivers") or [])
+                if Path(x).name.lower() == PROXY_DRIVER_DIR.name]
+        build_tree = ROOT.parent / PROXY_DRIVER_DIR.name
+        if ours == [norm_path_str(PROXY_DRIVER_DIR)] or (build_tree.exists() and ours == [norm_path_str(build_tree)]):
+            return "unchanged", ""
+        switch_driver_registration(True)
+    except Exception as e:
+        return "blocked", f"The SteamVR driver could not be enabled: {e}"
+    return "registered", f"Driver registered: {PROXY_DRIVER_DIR}"
+
+
 # ---------------------------------------------------------------------------
 # Driver pipes ("CMD <json>" out; "LOG <line>" / "STATS <json>" in, see af_ipc.cpp)
 # ---------------------------------------------------------------------------
@@ -1041,6 +1066,8 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._palette_btns: dict[str, ctk.CTkButton] = {}
         self._brand_logo_photo: tk.PhotoImage | None = None
         self._suppress_auto_save = True
+        self._restart_needed = False  # the driver was registered while SteamVR was running
+        self._driver_problem = ""     # why it could not be registered at the start
 
         self._build_layout()
         self._sync_ui_from_config()
@@ -1267,10 +1294,11 @@ class AmplifiedFramesWindow(ctk.CTk):
         )
         self.driver_banner.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         self.driver_banner.grid_columnconfigure(0, weight=1)
-        self._label(self.driver_banner, "SteamVR proxy driver is currently disabled.", size=12, color="danger_fg").grid(
-            row=0, column=0, padx=14, pady=8, sticky="w")
-        self._accent_button(self.driver_banner, "Enable Driver", lambda: self._set_driver_enabled(True),
-                            width=110, height=26, size=11).grid(row=0, column=1, padx=12, pady=6)
+        self.lbl_driver_banner = self._label(self.driver_banner, DRIVER_DISABLED_TEXT, size=12, color="danger_fg")
+        self.lbl_driver_banner.grid(row=0, column=0, padx=14, pady=8, sticky="w")
+        self.btn_driver_banner = self._accent_button(
+            self.driver_banner, "Enable Driver", lambda: self._set_driver_enabled(True), width=110, height=26, size=11)
+        self.btn_driver_banner.grid(row=0, column=1, padx=12, pady=6)
 
         # ---- Frame Generation ----
         self.var_fg_enabled = ctk.BooleanVar(value=True)
@@ -1599,9 +1627,21 @@ class AmplifiedFramesWindow(ctk.CTk):
     def _refresh_status_indicators(self):
         enabled, desc = get_driver_registration_state()
         self.lbl_drv_state.configure(text=desc, text_color=PALETTE["accent" if enabled else "status_warn"])
-        if enabled:
+        if self._restart_needed and not (enabled and _is_process_running("vrserver.exe")):
+            self._restart_needed = False
+        if enabled and not self._restart_needed:
             self.driver_banner.grid_forget()
         else:
+            if enabled:
+                self.driver_banner.configure(fg_color=PALETTE["bg_card"])
+                self.lbl_driver_banner.configure(text="Driver enabled. Restart SteamVR to start using it.",
+                                                 text_color=PALETTE["text_primary"])
+                self.btn_driver_banner.grid_remove()
+            else:
+                self.driver_banner.configure(fg_color=PALETTE["danger_bg"])
+                self.lbl_driver_banner.configure(text=self._driver_problem or DRIVER_DISABLED_TEXT,
+                                                 text_color=PALETTE["danger_fg"])
+                self.btn_driver_banner.grid()
             self.driver_banner.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         if any(self.conn_by_proc.values()):
             self.lbl_conn_badge.configure(text="● Connected (SteamVR active)", text_color=PALETTE["accent"])
@@ -1612,9 +1652,22 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._refresh_status_indicators()
         self.after(2000, self._periodic_driver_check)
 
+    def auto_enable_driver(self):
+        """At a normal start of the app (main()), not in the console checks."""
+        result, msg = auto_register_driver(self.cfg)
+        if msg:
+            self._append_log(f"[App] {msg}")
+        self._restart_needed = result == "registered"  # shown only while SteamVR is running
+        self._driver_problem = msg if result == "blocked" else ""
+        self._refresh_status_indicators()
+
     def _set_driver_enabled(self, enable: bool):
         try:
             _, desc = switch_driver_registration(enable)
+            self.cfg["driver_opt_out"] = not enable  # Disable is remembered: the next start does not enable it again
+            save_config(self.cfg)
+            self._restart_needed = enable
+            self._driver_problem = ""
             self._append_log(f"[App] Driver registration -> {desc} (Restart SteamVR to apply)")
             self._refresh_status_indicators()
             self._show_save_toast("Restart SteamVR to apply")
@@ -1890,7 +1943,9 @@ def main():
         idx = sys.argv.index("--screenshot")
         out_dir = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path("scratch_ui")
         raise SystemExit(run_screenshots(out_dir))
-    AmplifiedFramesWindow().mainloop()
+    app = AmplifiedFramesWindow()
+    app.auto_enable_driver()
+    app.mainloop()
 
 
 if __name__ == "__main__":
