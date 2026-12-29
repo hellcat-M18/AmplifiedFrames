@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 256" width="1120" height="256">
+  <g transform="translate(16, 16) scale(0.4375)">
+    <polygon points="86.00,24.00 426.00,24.00 488.00,86.00 488.00,426.00 426.00,488.00 86.00,488.00 24.00,426.00 24.00,86.00" fill="#111827"/>
+    <polygon points="208.00,128.00 332.00,384.00 282.00,384.00 263.59,346.00 174.41,346.00 195.72,302.00 242.28,302.00 208.00,231.23 134.00,384.00 84.00,384.00" fill="#ECEFF4"/>
+    <polygon points="236.00,128.00 428.00,128.00 428.00,176.00 259.25,176.00" fill="#EDAF38"/>
+    <polygon points="278.62,216.00 398.00,216.00 398.00,264.00 301.88,264.00" fill="#ECEFF4"/>
+  </g>
+  <text x="278" y="122" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="4" fill="#111827">AMPLIFIED</text>
+  <text x="280" y="194" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="60" font-weight="700" letter-spacing="14" fill="#475569">FRAMES</text>
+  <rect x="280" y="210" width="96" height="7" fill="#EDAF38"/>
+</svg>

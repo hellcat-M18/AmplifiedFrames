@@ -1,0 +1,204 @@
+YouTube UGC Dataset clips used to train VASS 1.3 (cropped, resampled and composited into synthetic scenes).
+Source of the credits: https://storage.googleapis.com/ugc-dataset/ATTRIBUTION
+CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+
+Animation_1080P-05f8 is an audio-removed excerpt from 'Behind the system (Animated shortfilm)' by 'Barsony David' licensed under CC BY 4.0
+Animation_1080P-0c4f is an audio-removed excerpt from 'SND:The Delivery' by 'Akagnma' licensed under CC BY 4.0
+Animation_1080P-18f5 is an audio-removed excerpt from 'Песочная анимация / Sand animation «Кот и котлета» [Official Music Video]' by 'Ирина Туманова' licensed under CC BY 4.0
+Animation_1080P-209f is an audio-removed excerpt from 'Animation Promotion' by 'arsen nasibulin' licensed under CC BY 4.0
+Animation_1080P-21dd is an audio-removed excerpt from 'Haruto - Student Animation' by 'LumanoidAU' licensed under CC BY 4.0
+Animation_1080P-2fff is an audio-removed excerpt from 'Fire Fairies of Infernus -- "Stark Reflections, Then the Rain" -- 3D Fractal Animation Music Video' by 'Stephen Sink' licensed under CC BY 4.0
+Animation_1080P-3dbf is an audio-removed excerpt from 'Mollie Davis Demo Reel 2016' by 'Mollie Davis' licensed under CC BY 4.0
+Animation_1080P-3e01 is an audio-removed excerpt from 'Fragments of Time (A 2D animated short)' by 'Jasper T' licensed under CC BY 4.0
+Animation_1080P-4214 is an audio-removed excerpt from 'Blender 3D Cycles tutorial - Fluid simulation introduction - Français - by KOPILOT' by 'BlenderKOPILOT' licensed under CC BY 4.0
+Animation_1080P-4be3 is an audio-removed excerpt from 'Grober & Voderhead' by 'Zellanimation's channel' licensed under CC BY 4.0
+Animation_1080P-4ea8 is an audio-removed excerpt from 'Midnight Snack horror animation by David Romero' by 'David Romero' licensed under CC BY 4.0
+Animation_1080P-58d3 is an audio-removed excerpt from 'Car Animation Test Render 2 (3D Max-Vray-Craft Direction Studio-Photoshop-Sony Vegas-After Effect)' by 'EnmoProduction' licensed under CC BY 4.0
+Animation_1080P-5dd8 is an audio-removed excerpt from 'Kerbal ISS Series Part 1' by 'Darkfoxx Bunyip' licensed under CC BY 4.0
+Animation_2160P-41dc is an audio-removed excerpt from 'Trip color code VR360 REALIDAD VIRTUAL' by 'LabART COCOA' licensed under CC BY 4.0
+Animation_2160P-6f3b is an audio-removed excerpt from 'dimensioning 1 VR' by 'Chiara Passa' licensed under CC BY 4.0
+CoverSong_1080P-033d is an audio-removed excerpt from 'Hallelujah - Éric Chenard' by 'comvou' licensed under CC BY 4.0
+CoverSong_1080P-0a86 is an audio-removed excerpt from 'Миша Марвин - С ней ( кавер мокко )' by 'Mokko group' licensed under CC BY 4.0
+CoverSong_1080P-0f3a is an audio-removed excerpt from 'СтакаНЫ - Сегодня праздник у девчат [СКА Кавер 2013]' by 'CtakaHbI' licensed under CC BY 4.0
+CoverSong_1080P-1963 is an audio-removed excerpt from 'Purple Wradegoo - La fuite - Live au Cavern 2011' by 'Purple Wradegoo' licensed under CC BY 4.0
+CoverSong_1080P-1b08 is an audio-removed excerpt from 'Супер Гуд -Лада седан баклажан (Рекорд Оркестр cover, System of a Down  )' by 'Супер Гуд' licensed under CC BY 4.0
+CoverSong_1080P-1b0c is an audio-removed excerpt from 'Cover Devastation -  [COVER]' by 'Florian Fröhlich' licensed under CC BY 4.0
+CoverSong_1080P-2207 is an audio-removed excerpt from 'СтакаНЫ - Сегодня праздник у девчат [СКА Кавер 2013]' by 'CtakaHbI' licensed under CC BY 4.0
+CoverSong_1080P-237f is an audio-removed excerpt from 'NIVVO -  EL CLARO' by 'NIVVO' licensed under CC BY 4.0
+CoverSong_1080P-3409 is an audio-removed excerpt from 'Trinity Cover - Kaosmos Live @ Vizzolo Predabissi' by 'Kaosmos Band' licensed under CC BY 4.0
+CoverSong_1080P-3499 is an audio-removed excerpt from 'Эроина/Eroina кавер by Serj Asryan :)' by 'Serj Asryan' licensed under CC BY 4.0
+CoverSong_1080P-3df8 is an audio-removed excerpt from 'Mashup Of Songs Pt 2 [TilroxTheo Cover]' by 'TilroxTheo' licensed under CC BY 4.0
+CoverSong_1080P-4bad is an audio-removed excerpt from 'День рождения Шурика, поздравление + кавер на FarCry3 (Falling Into a Dream)' by 'Morpech' licensed under CC BY 4.0
+CoverSong_1080P-5430 is an audio-removed excerpt from 'Pumped Up Kicks - Average (Cover HD)' by 'Eddy MP' licensed under CC BY 4.0
+CoverSong_1080P-5456 is an audio-removed excerpt from 'Tempo de Pipa - Cicero (André Carvalho)' by 'André Carvalho' licensed under CC BY 4.0
+CoverSong_1080P-5f92 is an audio-removed excerpt from 'THE BEATLES - YER BLUES [THE BLACKBACKS COVER]' by 'The BlackBacks' licensed under CC BY 4.0
+CoverSong_1080P-6f26 is an audio-removed excerpt from 'СтакаНЫ  - Крошка моя (Cover version)' by 'CtakaHbI' licensed under CC BY 4.0
+Gaming_1080P-0ce6 is an audio-removed excerpt from 'Betrayer (Ep. 2 - Sentry Post)' by 'Marshall Dyer' licensed under CC BY 4.0
+Gaming_1080P-0ef8 is an audio-removed excerpt from 'Single Player Series 1 Episode 4   Bigger Mushrooms' by 'Mr Ghost917' licensed under CC BY 4.0
+Gaming_1080P-12d4 is an audio-removed excerpt from 'Age of Empires III the War Chiefs ·· Linux Gameplay with Wine' by 'Manero666' licensed under CC BY 4.0
+Gaming_1080P-13e3 is an audio-removed excerpt from 'Funny solo fob digging with sniper' by 'Kaloyan Kanchev' licensed under CC BY 4.0
+Gaming_1080P-1704 is an audio-removed excerpt from 'The Hunter Primal Gameplay 8-9-2015' by 'Game Cooker US Rocks VR' licensed under CC BY 4.0
+Gaming_1080P-190d is an audio-removed excerpt from 'Betrayer PC GAMEPLAY MAXED' by 'SamseDK' licensed under CC BY 4.0
+Gaming_1080P-2221 is an audio-removed excerpt from 'BURKINA FASO vs TUNISIA FULL MATCH | CAN 2017 | PES 2017' by 'Ady Metzeler' licensed under CC BY 4.0
+Gaming_1080P-223e is an audio-removed excerpt from 'Halo 5: Multiplayer Beta - Part 1' by 'Clandor' licensed under CC BY 4.0
+Gaming_1080P-277c is an audio-removed excerpt from 'Gameplay demo: Battle for Wesnoth' by 'GNU Generation Gaming' licensed under CC BY 4.0
+Gaming_1080P-2e97 is an audio-removed excerpt from 'Zagrajmy w: H1Z1: King of the Kill #25 w/ Itann & Mariano (Gameplay PL)' by 'Itann Games' licensed under CC BY 4.0
+Gaming_1080P-3a9d is an audio-removed excerpt from 'Dwarfs #1 Gameplay z komentarzem @ keypadTV' by 'keypadTV' licensed under CC BY 4.0
+Gaming_1080P-3d58 is an audio-removed excerpt from 'Betrayer PC GAMEPLAY MAXED' by 'SamseDK' licensed under CC BY 4.0
+Gaming_1080P-44c4 is an audio-removed excerpt from 'Betrayer PC GAMEPLAY MAXED' by 'SamseDK' licensed under CC BY 4.0
+Gaming_1080P-45af is an audio-removed excerpt from 'Sniper Elite 4 Gameplay | Parte 3 ITA' by 'ADM Gameplay' licensed under CC BY 4.0
+Gaming_1080P-45fc is an audio-removed excerpt from 'Darkwood - Alpha 8.1 - 14 - [Chapter 2] Pot and Kettle' by 'Velvitonator' licensed under CC BY 4.0
+Gaming_1080P-4865 is an audio-removed excerpt from 'DayZ SA Gameplay: Getting Geared (medium pop) HD' by 'Apocalyptic Survivor 710' licensed under CC BY 4.0
+Gaming_1080P-51fc is an audio-removed excerpt from 'Warhammer 40,000: Dawn of War – Dark Crusade [3] Misguided Leadership' by 'Pudding Muffin' licensed under CC BY 4.0
+Gaming_1080P-564e is an audio-removed excerpt from 'Match 1 R1 - Lobo & Lobo vs PutItOnThePizza : 2v2 WAW Open Men of War: Assault Squad 2' by 'Strat29' licensed under CC BY 4.0
+Gaming_1080P-57ca is an audio-removed excerpt from 'BURKINA FASO vs TUNISIA FULL MATCH | CAN 2017 | PES 2017' by 'Ady Metzeler' licensed under CC BY 4.0
+Gaming_1080P-58ba is an audio-removed excerpt from 'Sniper Elite V2 Playthrough / Gameplay w/ Cookie P. 3 - The Ambusher' by 'Deathcookie' licensed under CC BY 4.0
+Gaming_1080P-6530 is an audio-removed excerpt from 'Assassin's Creed Rogue PC Gameplay Walkthrough Part 1 - NOW ON PC/1080p' by 'GIRL TroneHunter' licensed under CC BY 4.0
+Gaming_1080P-66d2 is an audio-removed excerpt from 'Age of Empires II HD | Hack Cheat ON | PC | GAMEPLAY ESPAÑOL LATINO' by 'Fram Mauas' licensed under CC BY 4.0
+Gaming_1080P-698a is an audio-removed excerpt from 'Gameplay. Yo jugando en team game 4v4 arabia' by 'Daniel Martinez' licensed under CC BY 4.0
+Gaming_1080P-6d53 is an audio-removed excerpt from 'Mordheim: City of the Damned, Skaven Gameplay' by 'Severino Pérez Santiago' licensed under CC BY 4.0
+Gaming_1080P-6dc6 is an audio-removed excerpt from 'Let's Play Fallout 4: Boston Airport Environs' by '[bass]-The Black Knight' licensed under CC BY 4.0
+Gaming_1080P-71a5 is an audio-removed excerpt from 'Middle Earth Shadow of Mordor Walkthrough Gameplay Part 2-The Slaver (PC)' by 'Ady Metzeler' licensed under CC BY 4.0
+Gaming_1080P-72c8 is an audio-removed excerpt from 'The Forest: Permadeath Day 7 - Infected' by 'Gun Tech.' licensed under CC BY 4.0
+Gaming_1080P-777b is an audio-removed excerpt from 'Betrayer PC GAMEPLAY MAXED' by 'SamseDK' licensed under CC BY 4.0
+Gaming_1080P-7a1e is an audio-removed excerpt from 'How to record Minecraft With ShadowPlay Best Way to Record Minecraft!' by 'FoopszGaming' licensed under CC BY 4.0
+Gaming_2160P-2b92 is an audio-removed excerpt from 'Battlefield 4 Let's play' by 'Tnts120' licensed under CC BY 4.0
+Gaming_2160P-2cb1 is an audio-removed excerpt from 'Battlefield 1 campaign gameplay #3 4K 60fps' by 'TheMadGatter' licensed under CC BY 4.0
+Gaming_2160P-2dc4 is an audio-removed excerpt from 'Battlefield 1  campaign gameplay #9 4K 60fps' by 'TheMadGatter' licensed under CC BY 4.0
+Gaming_2160P-348d is an audio-removed excerpt from 'What is Squad? | Welcome to the FPS you've needed | Squad Early Access Gameplay' by 'Amerkican' licensed under CC BY 4.0
+Gaming_2160P-34a1 is an audio-removed excerpt from 'R6 Siege: just two funny rounds' by 'sparr' licensed under CC BY 4.0
+Gaming_2160P-387f is an audio-removed excerpt from 'Heroes of the Storm Gameplay E.T.C. Verfluchtes Tal gegen KI "Lose" (UHD)' by 'Deskaunedsei DK' licensed under CC BY 4.0
+Gaming_2160P-4139 is an audio-removed excerpt from 'Dead Island:Riptide Gameplay MAX GRAPHICS at |2160p|' by 'mrAXEjack' licensed under CC BY 4.0
+Gaming_2160P-416f is an audio-removed excerpt from 'What is Squad? | Welcome to the FPS you've needed | Squad Early Access Gameplay' by 'Amerkican' licensed under CC BY 4.0
+Gaming_2160P-4258 is an audio-removed excerpt from 'The Fastest Escape Ever?? Dead By Deadlight Full 4K Gameplay!!' by 'Games AFAP' licensed under CC BY 4.0
+Gaming_2160P-5c53 is an audio-removed excerpt from 'Heroes of the Storm Gameplay E.T.C. Schwarzherzbucht gegen KI "Sieg" (UHD)' by 'Deskaunedsei DK' licensed under CC BY 4.0
+Gaming_2160P-673d is an audio-removed excerpt from 'World Of Warships CBT #1' by 'Viceguy' licensed under CC BY 4.0
+Gaming_2160P-6bb6 is an audio-removed excerpt from 'StarWars Battlefront Beta (PC Ultra Settings 4k 60fps)' by 'XHAUSTEDgamer' licensed under CC BY 4.0
+Gaming_2160P-6cd8 is an audio-removed excerpt from 'Battlefield 4. Операция "метро". gameplay 4' by 'Games Games' licensed under CC BY 4.0
+Gaming_2160P-7e80 is an audio-removed excerpt from 'Distortions - Gameplay  GTX1080TI & INTEL I7 7700K 2160P REAL 4K' by 'GIRL TroneHunter' licensed under CC BY 4.0
+HowTo_1080P-0267 is an audio-removed excerpt from 'Road Signs in GIMP' by 'Kris Occhipinti' licensed under CC BY 4.0
+HowTo_1080P-03fd is an audio-removed excerpt from 'Play doh slime' by 'Rhianne the girl Amin' licensed under CC BY 4.0
+HowTo_1080P-13aa is an audio-removed excerpt from 'Beyond the Cookbook #03 | Juicy Bear Burger & Amberseed Buns' by 'Mr. Sean' licensed under CC BY 4.0
+HowTo_1080P-1f3b is an audio-removed excerpt from 'Pi-Lib: Installing Raspbian' by 'Frederic P1370WSK1' licensed under CC BY 4.0
+HowTo_1080P-36a9 is an audio-removed excerpt from '[Wurm Unlimited] PvP - Desolation - How-To Episode 6' by 'Moot Red' licensed under CC BY 4.0
+HowTo_1080P-4d7b is an audio-removed excerpt from 'Cheap and easy watering method' by 'saanichreport' licensed under CC BY 4.0
+HowTo_1080P-52bb is an audio-removed excerpt from 'Install php - mysql - apache - imagemagik da terminale su CentOS (1)' by 'PJ Hooker' licensed under CC BY 4.0
+HowTo_1080P-55d1 is an audio-removed excerpt from 'Origami#|Motyl-paź rajski|PL|' by '9miskrit9' licensed under CC BY 4.0
+HowTo_1080P-63e4 is an audio-removed excerpt from 'что если взорвать ..... / that if a blow .....' by 'Lyolik 221' licensed under CC BY 4.0
+HowTo_1080P-63ec is an audio-removed excerpt from 'Nick's How To - Cook a Turkey' by 'Nick's How Tos' licensed under CC BY 4.0
+HowTo_1080P-64f7 is an audio-removed excerpt from 'Makramee DIY ✿ Mikro-Makramee für Schmuck ✿ Basistechnik - Ankerstich' by 'maraba design' licensed under CC BY 4.0
+HowTo_1080P-763c is an audio-removed excerpt from 'How to Winter Store A Supercar' by 'the.leviathan' licensed under CC BY 4.0
+HowTo_1080P-7cf2 is an audio-removed excerpt from '포항라이트   pohanglite  kimberlite black diamond was found first  in south of korea' by 'midman' licensed under CC BY 4.0
+HowTo_1080P-7f18 is an audio-removed excerpt from 'DIY Air Conditioner at Home   Toy Air Conditioner Easy' by 'CopiFitT3' licensed under CC BY 4.0
+Lecture_1080P-011f is an audio-removed excerpt from 'METU - Quantum Mechanics II - Week 7 - Lecture 2' by 'METUOpenCourseWare' licensed under CC BY 4.0
+Lecture_1080P-1709 is an audio-removed excerpt from 'Mellankod och optimering (Kompilatorer och interpretatorer föreläsning 11) del 3' by 'Thomas Padron-McCarthy' licensed under CC BY 4.0
+Lecture_1080P-1969 is an audio-removed excerpt from 'Technische Informatik, Professor Froitzheim, Vorlesung 08, 07.05.2013' by 'TUBergakademie' licensed under CC BY 4.0
+LiveMusic_1080P-14af is an audio-removed excerpt from 'Cró! - concierto banda invitada 29 Villa de Bilbao' by 'StereoZona Television' licensed under CC BY 4.0
+LiveMusic_1080P-157b is an audio-removed excerpt from 'Guy Marc VADELEUX version latino sur la Grande Scène du CARIMEX.' by 'CARIMEX™' licensed under CC BY 4.0
+LiveMusic_1080P-21dd is an audio-removed excerpt from 'reel concierto Folcklorico' by 'Tarick Pérez' licensed under CC BY 4.0
+LiveMusic_1080P-28fe is an audio-removed excerpt from '/29.11.2013/ Оксана Почепа (Акула) - Прости, прости' by 'Оксана Почепа' licensed under CC BY 4.0
+LiveMusic_1080P-2930 is an audio-removed excerpt from '160723 XIA 5th ASIA TOUR CONCERT IN BANGKOK 'XIGNATURE'' by 'Bugaboo.TV' licensed under CC BY 4.0
+LiveMusic_1080P-3f95 is an audio-removed excerpt from '8th Grade Winter Concert' by 'HCAM' licensed under CC BY 4.0
+LiveMusic_1080P-51f6 is an audio-removed excerpt from '170107 Monsta X The First Asia Fan Meeting in Bangkok' by 'Bugaboo.TV' licensed under CC BY 4.0
+LiveMusic_1080P-541f is an audio-removed excerpt from 'Hopkins School 5th Grade Winter Concert' by 'HCAM' licensed under CC BY 4.0
+LiveMusic_1080P-6d1a is an audio-removed excerpt from 'Felipe Ospina  en Concierto Mas y mas' by 'CANAL BOXMOV' licensed under CC BY 4.0
+LiveMusic_1080P-7948 is an audio-removed excerpt from '2018蔡恩雨演唱會#台灣站— I Love the sky' by 'Lu ShaoMing' licensed under CC BY 4.0
+LiveMusic_1080P-7ead is an audio-removed excerpt from 'Arrows at The Blue Lagoon (Full Show) - Santa Cruz, CA' by 'Arrows Band' licensed under CC BY 4.0
+LyricVideo_1080P-16b6 is an audio-removed excerpt from 'This Sickness Has Got To End (ABL 056)' by 'A Beautiful Life' licensed under CC BY 4.0
+LyricVideo_1080P-1b04 is an audio-removed excerpt from 'Ranger in the Manger' by 'TheCaveChannel' licensed under CC BY 4.0
+LyricVideo_1080P-1d75 is an audio-removed excerpt from 'Timo Komulainen - Destroy' by 'Timo Komulainen' licensed under CC BY 4.0
+LyricVideo_1080P-2946 is an audio-removed excerpt from 'Personal Stuff - Queen of Falseness' by 'Personal Stuff' licensed under CC BY 4.0
+LyricVideo_1080P-41ee is an audio-removed excerpt from 'FOC - Morning [Official Lyric Video]' by 'picstacy' licensed under CC BY 4.0
+LyricVideo_1080P-4b40 is an audio-removed excerpt from 'bog[~]morok - baehafra -' by 'bogmorokband' licensed under CC BY 4.0
+LyricVideo_1080P-5461 is an audio-removed excerpt from 'Alan Wake - Ep.1 - Fear of the dark' by 'DrBadTouchJr' licensed under CC BY 4.0
+LyricVideo_1080P-63d4 is an audio-removed excerpt from 'Canción De Despedida (Letra Oficial)' by 'Rodrigo Madrigal Y Alberto Ibáñez Oficial' licensed under CC BY 4.0
+LyricVideo_1080P-725e is an audio-removed excerpt from 'SEPT 4, 2016 OUR DAILY GRACE' by 'LONNIE MARTIN' licensed under CC BY 4.0
+LyricVideo_1080P-756a is an audio-removed excerpt from 'PP U8 At the Name of Jesus (Philippians 2:8b-11) VOX' by 'Hello from Resourcewell' licensed under CC BY 4.0
+MusicVideo_1080P-04b6 is an audio-removed excerpt from 'Cadence Kid - Hold on Me' by 'NFMLA' licensed under CC BY 4.0
+MusicVideo_1080P-0706 is an audio-removed excerpt from 'Myniakal - Piranhas (Official Music Video)' by 'Liam Higgins' licensed under CC BY 4.0
+MusicVideo_1080P-16e6 is an audio-removed excerpt from 'ADHOCWEBS' by 'BUHO homestudio' licensed under CC BY 4.0
+MusicVideo_1080P-18f5 is an audio-removed excerpt from '3D - CGI Music Video' by 'InvisibleSandwichTM' licensed under CC BY 4.0
+MusicVideo_1080P-1a53 is an audio-removed excerpt from 'Klanxman x Stickz - On Sight | @1OSMVision [ @klank82dp @itsnathaniell ]' by 'OSM Vision' licensed under CC BY 4.0
+MusicVideo_1080P-24f5 is an audio-removed excerpt from 'DMIZE - WHEREVER (OFFICIAL MUSIC VIDEO HD)' by 'Water Tower Productions' licensed under CC BY 4.0
+MusicVideo_1080P-2b2b is an audio-removed excerpt from 'Flying Over The Homeland - Eternity  ( Single 2015 ) Official video' by 'Flying Over The Homeland' licensed under CC BY 4.0
+MusicVideo_1080P-2d1c is an audio-removed excerpt from 'Coodabang, Trevor T. & C.Tidy-  Yall Nigga Kno Whats Up (Official Music Video)' by 'Reel Artist Media' licensed under CC BY 4.0
+MusicVideo_1080P-34ff is an audio-removed excerpt from 'Jeay-Száll a dallal (OFFICIAL MUSIC VIDEO)' by 'Tibor Csősz' licensed under CC BY 4.0
+MusicVideo_1080P-3a50 is an audio-removed excerpt from 'Dino "Blessed" ft. Brooks the Prophet [MUSIC VIDEO]' by 'Running Bodies' licensed under CC BY 4.0
+MusicVideo_1080P-453f is an audio-removed excerpt from 'Müller - Economique (Official Video)' by 'Müller Music' licensed under CC BY 4.0
+MusicVideo_1080P-5072 is an audio-removed excerpt from 'Music Video: 23 ROM' by 'FinessetheArtist' licensed under CC BY 4.0
+MusicVideo_1080P-65c6 is an audio-removed excerpt from 'AVEYRO x BIG GUEB - DRAPEAU AK7IL (Official Music Video) [BFTV.org]' by 'bftvmusic' licensed under CC BY 4.0
+MusicVideo_1080P-6c1d is an audio-removed excerpt from 'Vockalibre - Douja - clip' by 'Vockalibre M' licensed under CC BY 4.0
+MusicVideo_1080P-7265 is an audio-removed excerpt from 'NO VOY A CAMBIAR (VIDEOCLIP) LENA de FOLLAOSESTO' by 'VolnyFilms AlexGomis' licensed under CC BY 4.0
+Sports_1080P-08e1 is an audio-removed excerpt from 'Taichi -4' by 'Iulius Caesar FP' licensed under CC BY 4.0
+Sports_1080P-0d0c is an audio-removed excerpt from '2017 0423 150236 006' by 'Shawn L' licensed under CC BY 4.0
+Sports_1080P-15d1 is an audio-removed excerpt from 'CHUNG KET GIAI BONG DA CONG AN NINH THUAN 2017-H1' by 'Quan Tran' licensed under CC BY 4.0
+Sports_1080P-19d8 is an audio-removed excerpt from '에코 토루A 10월 27일 06시 우왕좌왕 0VS7 야실' by 'jo woo jin' licensed under CC BY 4.0
+Sports_1080P-1bf7 is an audio-removed excerpt from 'Woodwork Challenge' by 'Alex Lebron6' licensed under CC BY 4.0
+Sports_1080P-241e is an audio-removed excerpt from 'HRJA Outback Adventure Park Trailride 3/22/2014' by 'Jamie Giuliani' licensed under CC BY 4.0
+Sports_1080P-2524 is an audio-removed excerpt from 'Pangue vs Antapacay (18/08/2018)' by 'PortalDelRugby' licensed under CC BY 4.0
+Sports_1080P-28a6 is an audio-removed excerpt from 'Week 5: The Might Tucks vs Hunty Bears (Advanced)' by 'Volleyball Austin' licensed under CC BY 4.0
+Sports_1080P-3a3b is an audio-removed excerpt from 'Paul Veenemans Prijs 2018 bij Hemus' by 'Koos Termorshuizen' licensed under CC BY 4.0
+Sports_1080P-3db7 is an audio-removed excerpt from '2 КХ 9 Akvelon - Парафан 1 тайм' by 'Людмила Батруштай' licensed under CC BY 4.0
+Sports_1080P-3eb0 is an audio-removed excerpt from 'International GTOpen 2018 ROUND 4 HUNGARY - Hungaroring Qualy 1 ITALIANO' by 'International GT Open series' licensed under CC BY 4.0
+Sports_1080P-43e2 is an audio-removed excerpt from '2do TORNEO DE TIROS LIBRES!⚽️  👬👬  🥅  Freekick masters 2018 |⚽️ De Volea!' by 'De Volea!' licensed under CC BY 4.0
+Sports_1080P-47e9 is an audio-removed excerpt from 'Grupa zielona cz 1 szkolenie techniki jazdy dla Bsm Bolce z Turbo Pabianice' by 'Szkoła Kierowców Turbo' licensed under CC BY 4.0
+Sports_1080P-49c5 is an audio-removed excerpt from 'Takedown Wrestling TV - March 28, 2017' by 'Takedown Wrestling' licensed under CC BY 4.0
+Sports_1080P-6571 is an audio-removed excerpt from '0519 樹林週六第五季 NTB vs 依馳國際 01' by 'LIVE D-' licensed under CC BY 4.0
+Sports_1080P-6710 is an audio-removed excerpt from 'Final B-10 Sábado Donosti Cup 2018' by 'TorneoDonostiCup' licensed under CC BY 4.0
+Sports_1080P-679d is an audio-removed excerpt from 'BSU Volleyball Looking to Rise Up' by 'LPTV - Lakeland Public Television' licensed under CC BY 4.0
+Sports_1080P-7203 is an audio-removed excerpt from 'Череповец   Тихвин' by 'karelalex' licensed under CC BY 4.0
+Sports_1080P-7584 is an audio-removed excerpt from 'RallySprint Eskiltuna del2 2014' by 'GalskapMotorsportcom' licensed under CC BY 4.0
+Sports_1080P-76a2 is an audio-removed excerpt from '2015_3_14 NorCal Bears vs Sabercats' by 'TK25ist' licensed under CC BY 4.0
+Sports_1080P-7dba is an audio-removed excerpt from '10 КХ 8 United - PejMaj 2 матч 1 тайм' by 'Людмила Батруштай' licensed under CC BY 4.0
+Sports_2160P-0455 is an audio-removed excerpt from 'Sakke Häyrinen / VRT' by 'Sakke Hayrinen' licensed under CC BY 4.0
+Sports_2160P-086d is an audio-removed excerpt from '24h roller Le Mans, vuelta reconocimiento pt3 01-07-2017' by 'pisto patin' licensed under CC BY 4.0
+Sports_2160P-1261 is an audio-removed excerpt from '【ソフトテニスドッキリ】もしも練習中にブチギレしたらどんな反応するのか!' by 'あゆ タロウ' licensed under CC BY 4.0
+Sports_2160P-1733 is an audio-removed excerpt from 'Sifu Nihat Atamtürk - Chinese Boxing Technic Series' by 'Chinese Boxing Akademie' licensed under CC BY 4.0
+Sports_2160P-1b70 is an audio-removed excerpt from 'Skyriders Freshmen and JV PRT Day2 pt8' by 'Z Cordova' licensed under CC BY 4.0
+Sports_2160P-210c: used, but no entry in the ATTRIBUTION file when checked on 2026-12-29
+Sports_2160P-2626 is an audio-removed excerpt from 'ISF Aken '18 - 400 wissel - Arjan Knipping (PSV)' by 'Albion Swimming' licensed under CC BY 4.0
+Sports_2160P-279f is an audio-removed excerpt from '北新九年級排球決賽2場' by '田立瑋' licensed under CC BY 4.0
+Sports_2160P-2a83 is an audio-removed excerpt from 'GOPR6286' by 'Thương Nguyễn' licensed under CC BY 4.0
+Sports_2160P-2e1d is an audio-removed excerpt from 'World Cup Eindhoven '18 - 50 vlinder - Floris' by 'Albion Swimming' licensed under CC BY 4.0
+Sports_2160P-300d is an audio-removed excerpt from 'Spezialsprunglauf um den Pokal des Ostdeutschen Sparkassenverbandes' by 'Günter Grützner' licensed under CC BY 4.0
+Sports_2160P-324e is an audio-removed excerpt from 'Voltige op het Horse Event 2016 met Tessa, Rick, Kim en Fenna! * Hart voor Paarden *' by 'Hart voor Paarden' licensed under CC BY 4.0
+Sports_2160P-349c is an audio-removed excerpt from '4K Rear-facing 5-27-18 COTA Ridesmart Trackday, L2A, S4' by 'Concordeagle' licensed under CC BY 4.0
+Sports_2160P-3a9a is an audio-removed excerpt from '「We Love Marines」超絶カワイイッ♥M☆Splash!!MIWA 千葉ロッテマリーンズ' by 'hirune5656' licensed under CC BY 4.0
+Sports_2160P-3d85 is an audio-removed excerpt from 'Boys 2004 Academy - SLSG Chelsea - 1 min in to First goal Against (0-1)' by 'PAO STL Videos' licensed under CC BY 4.0
+Sports_2160P-4201 is an audio-removed excerpt from 'On Board 100 : Estonia 20 (Detroit 1988) [4K]' by 'Maxou Le Pilote' licensed under CC BY 4.0
+Sports_2160P-49f1 is an audio-removed excerpt from 'IGRIŠČE- VRSAR, AVGUST 2017- feat. ŽIGA (4K)' by 'Luka Markošek' licensed under CC BY 4.0
+Sports_2160P-4e9f is an audio-removed excerpt from 'Real Miami U14' by 'Alejandro Roca' licensed under CC BY 4.0
+Sports_2160P-5ef3 is an audio-removed excerpt from 'Athens vs Notre Dame   Sept 30, 2017' by 'Richard Arnold' licensed under CC BY 4.0
+Sports_2160P-69b9 is an audio-removed excerpt from '03.06.2018 Видео с финала турнира по настольному теннису в Клубе ТеннисОк' by 'Клуб настольного тенниса «ТеннисОк»' licensed under CC BY 4.0
+Sports_2160P-6b28 is an audio-removed excerpt from 'The Golden Knight In The Queen City' by 'Massey Twins' licensed under CC BY 4.0
+Sports_2160P-7af7 is an audio-removed excerpt from 'GOPR6541' by 'Thương Nguyễn' licensed under CC BY 4.0
+Vlog_1080P-010b is an audio-removed excerpt from 'WIEN VLOG#002 - EIN LANG ERSEHNTES PAKET IST DA!' by 'StrongPersonality' licensed under CC BY 4.0
+Vlog_1080P-18da is an audio-removed excerpt from 'The Best Of A Beautiful Life: Two Months Of My Life In Twenty Minutes (ABL 059)' by 'A Beautiful Life' licensed under CC BY 4.0
+Vlog_1080P-1df9 is an audio-removed excerpt from 'Dos Vlog #104: Когда что-то пошло не так... | Влог' by 'Dos Blog' licensed under CC BY 4.0
+Vlog_1080P-2394 is an audio-removed excerpt from 'The Best Of A Beautiful Life: Two Months Of My Life In Twenty Minutes (ABL 059)' by 'A Beautiful Life' licensed under CC BY 4.0
+Vlog_1080P-26dc is an audio-removed excerpt from 'The Next Level??? | Barn Vlog' by 'Sydia' licensed under CC BY 4.0
+Vlog_1080P-2cda is an audio-removed excerpt from 'My Supercar Vlog: Helicopter Drone Fun' by 'Supercars of London' licensed under CC BY 4.0
+Vlog_1080P-3744 is an audio-removed excerpt from 'VLOGS - PILIH GO CAR ATAU BLUE BIRD ? ATAU LAINNYA ??' by 'bobz capulet /  gorilla pro' licensed under CC BY 4.0
+Vlog_1080P-4f26 is an audio-removed excerpt from 'ROCK DOVE STICKER GIVE AWAY! | VLOG' by 'regulardan' licensed under CC BY 4.0
+Vlog_1080P-52fe is an audio-removed excerpt from '"Een pettendief!" - PrittTV VLOG #5: WOENSDAG VLOG!! |PrittTV😫😫' by 'PrittTV' licensed under CC BY 4.0
+Vlog_1080P-5904 is an audio-removed excerpt from 'Vlog Quick & Dirty 04.07.2015' by 'Mario Thiel' licensed under CC BY 4.0
+Vlog_1080P-62fc is an audio-removed excerpt from 'Vlog #4: paseo a baños Taira al noreste de Calama' by 'Simon Zlachevsky' licensed under CC BY 4.0
+Vlog_1080P-64b6 is an audio-removed excerpt from 'Motorradtour Südfrankreich 2018-09-22-006-b inj' by 'DraKuhla' licensed under CC BY 4.0
+Vlog_1080P-6686 is an audio-removed excerpt from 'STORY TIME: I Got Arrested & Ran Away' by 'TheBells PlusOne' licensed under CC BY 4.0
+Vlog_2160P-0577 is an audio-removed excerpt from 'Aerial Cinematography | AlexGV' by '~Vlogs by Alex~' licensed under CC BY 4.0
+Vlog_2160P-059c is an audio-removed excerpt from 'ClickBaitas?!! 500 Epizodas Jau Čia!?! |Aivaras Misiūnas| |Daily Vlogs|' by 'Aivaro Vlog' licensed under CC BY 4.0
+Vlog_2160P-255c is an audio-removed excerpt from 'East Sussex Road Trip!  Vlog #014[4k]' by 'Mark Stinchon' licensed under CC BY 4.0
+Vlog_2160P-2b2d is an audio-removed excerpt from 'Long Overdue - Komodo trip Vlog 2017 part 1' by 'Felix Huray' licensed under CC BY 4.0
+Vlog_2160P-3019 is an audio-removed excerpt from 'Are These Eggs OK? #the_day #vlog #vlogger' by 'Adrian Bacon' licensed under CC BY 4.0
+Vlog_2160P-327a is an audio-removed excerpt from 'No Sauuuce! | Vlog 016' by 'Mike Omoniyi' licensed under CC BY 4.0
+Vlog_2160P-408f is an audio-removed excerpt from 'Daily VLOG #002  | Popáleniny?  !' by 'Dandys' licensed under CC BY 4.0
+Vlog_2160P-4362 is an audio-removed excerpt from 'ClickBaitas?!! 500 Epizodas Jau Čia!?! |Aivaras Misiūnas| |Daily Vlogs|' by 'Aivaro Vlog' licensed under CC BY 4.0
+Vlog_2160P-4419 is an audio-removed excerpt from 'UDE OG FEJRE!' by 'Casper Harding' licensed under CC BY 4.0
+Vlog_2160P-4655 is an audio-removed excerpt from 'Long Overdue - Komodo trip Vlog 2017 part 1' by 'Felix Huray' licensed under CC BY 4.0
+Vlog_2160P-5874 is an audio-removed excerpt from 'VLOG 2 | MILAN FASHIONWEEK' by 'Maria Jernov' licensed under CC BY 4.0
+Vlog_2160P-6629 is an audio-removed excerpt from 'Big Spiders- Vlog 021' by 'Gordon Cato' licensed under CC BY 4.0
+Vlog_2160P-6f92 is an audio-removed excerpt from 'Padedame Edvinui a.k.a BSM :) Darbai Kaime!?? |AIVARAS|' by 'Aivaro Vlog' licensed under CC BY 4.0
+Vlog_2160P-7324 is an audio-removed excerpt from 'Long Overdue - Komodo trip Vlog 2017 part 1' by 'Felix Huray' licensed under CC BY 4.0
+Vlog_2160P-77d8 is an audio-removed excerpt from 'TEAM STAINLESS CHARITY LINKUP - HEELZ & WHEELZ | VLOG 22' by 'Ruel Hinds' licensed under CC BY 4.0
+Vlog_2160P-7b10 is an audio-removed excerpt from 'Daily Vlog #550!?? Filmas Beveik Baigtas??!' by 'Aivaro Vlog' licensed under CC BY 4.0
+Vlog_2160P-7b5c is an audio-removed excerpt from 'Daily Vlog #550!?? Filmas Beveik Baigtas??!' by 'Aivaro Vlog' licensed under CC BY 4.0

@@ -1,0 +1,87 @@
+# Amplified Frames
+
+SteamVR のゲーム映像に、NN による**フレーム生成（2x）**と**超解像**をかけて Virtual Desktop へ渡す、実験的なドライバと GUI です。
+
+*Experimental SteamVR proxy driver that adds neural frame generation (2x) and upscaling to PC VR games streamed through Virtual Desktop. The GUI is in English; this document is in Japanese for now.*
+
+> **実験版です。** SteamVR のドライバとして動くため、不具合があると SteamVR が起動しない・映像が乱れることがあります。下の「元に戻す」を先に読んでください。
+
+## 動作環境
+
+| 項目 | 内容 |
+|---|---|
+| OS | Windows 11（64-bit） |
+| 接続 | Virtual Desktop Streamer（標準の場所にインストールされたもの）と SteamVR |
+| GPU | Vulkan 1.3 と、シェーダの 16-bit float / 8-bit int に対応したもの。超解像には `VK_KHR_cooperative_matrix` も必要 |
+| 動作確認済み | **Radeon RX 7800 XT のみ**。ほかの GPU（NVIDIA・Intel を含む）は未確認 |
+| ランタイム | Microsoft Visual C++ 2015-2022 再頒布可能パッケージ（x64） |
+
+Steam Link、ALVR、有線接続の HMD には対応していません。
+
+## 使い方
+
+1. SteamVR を終了し、`AmplifiedFrames.exe` を起動します。
+2. Main タブ上部の **Enable Driver** を押します。
+3. SteamVR を起動します。Frame Generation と Upscaling はそれぞれ GUI で切り替えられます。
+
+### 元に戻す
+
+GUI でドライバを無効にして SteamVR を再起動します。登録先は `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` で、初回の変更前の内容が同じ場所の `openvrpaths.vrpath.af_backup` に残ります。GUI が開けないときは、この JSON の `external_drivers` から `driver_amplified_frames` の行を消してください。
+
+## モデル
+
+| 名前 | 役割 |
+|---|---|
+| SPIRE 1.7 | フレーム生成 |
+| VASS 1.3 | アンチエイリアスを兼ねた超解像 |
+
+重みの扱いは [models/README.md](models/README.md)、学習素材は [DATASETS.md](DATASETS.md) を見てください。
+
+## 既知の問題
+
+- 動きの速い場面や細かい繰り返し模様では、生成フレームが乱れることがあります。
+- 描画の姿勢ずれと、XSOverlay などのオーバーレイの点滅が起きたことがあります。対策は入れましたが、直ったことの確認は終わっていません。
+- フレーム生成は 2x だけです。
+
+報告には GPU、ドライバの版、HMD、ゲーム名と、`%LOCALAPPDATA%\AmplifiedFrames` のログを添えてください。ログには PC 内のパスが含まれることがあるので、中身を見てから添付してください。
+
+## ビルド
+
+必要なもの：Visual Studio 2022（C++）、Windows SDK 10.0.26100、CMake 3.20 以降、Vulkan SDK、[DXC](https://github.com/microsoft/DirectXShaderCompiler/releases) 1.10 以降（`dxc.exe` に PATH を通す）、Python 3.11。
+
+```powershell
+# 1. シェーダ
+cmake -S sr/vulkan -B build/vkw -G "Visual Studio 17 2022" -A x64
+cmake --build build/vkw --config Release
+cmake -S fg/vulkan -B build/fgvk -G "Visual Studio 17 2022" -A x64
+cmake --build build/fgvk --config Release
+
+# 2. ドライバとランチャー
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+
+# 3. 配布用の一式（dist/amplified_frames_app/）
+python -m venv .venv
+.\.venv\Scripts\pip install -r gui\requirements.txt
+.\.venv\Scripts\python .\tools\build_gui_dist.py
+```
+
+ヘッドセットなしの確認：
+
+```powershell
+.\build\Release\af_interop_test.exe 60                                      # D3D11 と D3D12 の受け渡し
+.\build\Release\af_srio_bench.exe --sr vass_1_3_tanfxaa --edge-load --sec 10  # 超解像
+.\.venv\Scripts\python .\gui\af_app.pyw --selftest
+```
+
+## 開発について
+
+このリポジトリは、非公開の開発用リポジトリから実行に必要な部分を書き出したものです。学習コードと実験記録は含みません。Pull Request は開発側に取り込んでから、次の書き出しで反映します。
+
+## ライセンス
+
+コードは [MIT](LICENSE) です。モデルの重み（`models/`）は別で、[FSL-1.1-MIT](models/LICENSE.md) です。競合する商用製品・サービスへの組み込み以外は自由に使え、各版は公開から 2 年後に MIT でも使えるようになります（[説明](models/README.md)）。第三者の成果物は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめています。
+
+HMD の姿勢を揺らして超解像の標本を増やす発想は [DLSSVRCHAT](https://github.com/patinbsb/DLSSVRCHAT) を参考にしました（コードは使っていません）。
+
+Virtual Desktop、SteamVR、VRChat の各権利者とは関係のない、非公式のソフトウェアです。
