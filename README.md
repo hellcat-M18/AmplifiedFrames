@@ -38,6 +38,8 @@ Steam Link、ALVR、有線接続の HMD には対応していません。
 
 Render Scale が 100% のとき、Upscaling は主にアンチエイリアスとして働きます。GPU の負荷を下げたいときは Render Scale を下げてください。
 
+アップスケール先の解像度は、**Virtual Desktop 側の設定**（ヘッドセットの Streaming タブの VR Graphics Quality）で決まります。Render Scale で変わるのはゲームが描く解像度だけで、出力は常に Virtual Desktop が指定する片目の解像度に合わせます。Render Scale は画素数の割合なので、50% なら縦横それぞれ約 71% です。Virtual Desktop の設定を変えたら SteamVR を再起動してください。
+
 GUI の起動中は、SteamVR 全体の解像度倍率を Render Scale の値に置き換え、GUI の終了時に元へ戻します。SteamVR が異常終了した場合などは戻らないことがあるので、そのときは SteamVR の設定で解像度を確認してください。
 
 ### VRChat の推奨設定
