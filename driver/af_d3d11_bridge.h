@@ -155,6 +155,8 @@ class D3D11Bridge {
   /** sr: exported SR model directory/name loaded by NativeSrEngine on its worker thread. */
   void setSrSource(const std::string& srDir) { srDir_ = srDir; }
   void setVkQueue(const std::string& q) { stage12_.setVkQueue(q); }
+  void setSrPath(const std::string& p) { stage12_.setSrPath(p); }
+  bool srFailedFor(const std::string& model) const { return stage12_.srFailedFor(model); }
   void requestSnapshot() { snapshotPending_ = true; }
   /** fg: rotation-only reprojection of the previous frame to the current frame's pose before generation (kWarpHLSL):
    *  rot[e] = Rs^T * Rt row-major (source = previous, target = current pose), proj[e] = raw projection tangents

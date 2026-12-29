@@ -15,8 +15,8 @@
 //       (Windows: the bridge's hand-over. D3D11 shared NT-handle textures (RGBA8 TYPELESS) imported as VkImages, the
 //       D3D11 shared fence imported as a timeline semaphore; D3D11 Signal(v1) -> Vulkan wait v1, copy in, the engine,
 //       copy out, signal v2 -> D3D11 Wait(v2) -> read back and compare (eye 0), then a timed run)
-// Environment: KVK_BOT=scalar|cm|int8 (the 3x3: scalar, cooperative matrix fp16, or int8 = botQ; default int8 for qat8
-// models, else cm), KVK_OUT8=0|1 (output RGBA16F or RGBA8; default: verify 0, bench 1), KVK_BOT_ROWS / KVK_BOTQ_ROWS
+// Environment: KVK_BOT=scalar|cm|int8|half (the 3x3: scalar, cooperative matrix fp16, int8 = botQ, or half = plain fp16
+// without VK_KHR_cooperative_matrix; default int8 for qat8 models, else cm), KVK_OUT8=0|1 (output RGBA16F or RGBA8; default: verify 0, bench 1), KVK_BOT_ROWS / KVK_BOTQ_ROWS
 // (rows per workgroup; botQ's must match the shader's BOTQ_ROWS). Debug (verify): KVK_DUMP=<file> (the head's input after
 // frame 1, float [qh][qw][f4]), KVK_DUMPQ=<file> (both int8 feature buffers, raw), KVK_STOP=k (only the first k bot layers),
 // KVK_MOTION=a,b,c,d,e,f (frame 2's history warped with that affine, as ref_kern.py --motion), KVK_REPEAT=n.
@@ -325,27 +325,28 @@ int main(int argc, char** argv) {
   std::string mode = argv[1];
   if (mode == "caps") { Ctx c; c.init(); c.printCoopMat(); return 0; }
   uint32_t W = atoi(argv[4]), H = atoi(argv[5]), OW = atoi(argv[6]), OH = atoi(argv[7]);
-  Ctx c;
-  c.init();
-  Shared sh;
   const char* eo = getenv("KVK_OUT8");
   const char* eb = getenv("KVK_BOT");
   bool out8 = eo ? atoi(eo) != 0 : mode != "verify";  // interop: RGBA8 (the shared textures)
   int botMode = 1;  // default: int8 for qat8 models (KVK_BOT=cm for their fp16 path), else cooperative matrix fp16
   if (eb && std::string(eb) == "scalar") botMode = 0;
   else if (eb && std::string(eb) == "int8") botMode = 2;
+  else if (eb && std::string(eb) == "half") botMode = 3;
   else if (!eb) {
     std::ifstream mf(argv[2], std::ios::binary);
     int32_t h[16] = {};
     mf.read((char*)h, sizeof(h));
     if (h[11]) botMode = 2;
   }
+  Ctx c;
+  c.init(nullptr, -1, botMode != 3);
+  Shared sh;
   const char* edi = getenv("KVK_DIRECT_IO");
   const char* enl = getenv("KVK_NO_LOAD");
   bool directIo = (mode == "interop") && (edi ? atoi(edi) != 0 : true);
   bool noLoad = directIo && (enl ? atoi(enl) != 0 : true);
   sh.init(&c, argv[2], argv[3], out8, botMode, false, directIo, directIo, noLoad);
-  const char* bmName = botMode == 0 ? "scalar" : botMode == 1 ? "cooperative matrix fp16" : "cooperative matrix int8";
+  const char* bmName = botMode == 0 ? "scalar" : botMode == 1 ? "cooperative matrix fp16" : botMode == 2 ? "cooperative matrix int8" : "half (no CM)";
   printf("model: f4 %d, n_bot %d, sub %d, taa %d; %ux%u -> %ux%u; out %s, 3x3 %s%s%s\n", sh.m.f4, sh.m.nBot, sh.m.sub, sh.m.taa,
          W, H, OW, OH, out8 ? "RGBA8" : "RGBA16F", bmName, directIo ? ", direct IO" : "", noLoad ? ", no load" : "");
 #ifdef _WIN32

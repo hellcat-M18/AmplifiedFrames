@@ -407,7 +407,8 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     // switch) goes with passthrough / copy_passthrough (every frame upscaled) and fg (FG at the app's resolution, then
     // the generated and the real frame both upscaled); the blend modes ignore it.
     const bool fgMode = cfg.mode == "fg";
-    const bool srMode = cfg.srEnabled && (fgMode || cfg.mode == "passthrough" || cfg.mode == "copy_passthrough");
+    // an SR model that failed to load counts as off: FG goes on at the app's resolution (2026-12-29)
+    const bool srMode = cfg.srEnabled && !bridge_.srFailedFor(cfg.srModel) && (fgMode || cfg.mode == "passthrough" || cfg.mode == "copy_passthrough");
     const bool doubleMode = fgMode || cfg.mode == "double_blend" || cfg.mode == "d3d12_blend";
     const bool useBridge = cfg.enabled && (cfg.mode == "copy_passthrough" || doubleMode || srMode) && !queuedLayers_.empty();
     bool handled = false;
@@ -534,6 +535,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
           if (fgMode) bridge_.setFgSource(fgCaptureDir(cfg, eyeW, eyeH), cfg.staticRule, cfg.fgBackend);
           if (srMode) bridge_.setSrSource(cfg.srModel);
           bridge_.setVkQueue(cfg.vkQueue);
+          bridge_.setSrPath(cfg.srPath);
           if (!compositorFrame && !cfg.dashboardVisible && af::IpcHub::instance().takeSnapshotRequest()) {
             bridge_.requestSnapshot();
           }

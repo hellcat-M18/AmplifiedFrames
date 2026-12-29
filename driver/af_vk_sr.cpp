@@ -3,6 +3,7 @@
 
 #include "kern_vk_engine.h"
 #include "fg_vk_engine.h"
+#include "af_gpu_check.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -58,6 +59,8 @@ struct VkSr::Impl {
   uint32_t srGen = 1;
   std::string model, spv;
   int botMode = 1;
+  std::string srPath = "auto", srSpvDir;
+  gpucheck::Entry check;  // the stored result for this device ("auto" only; key empty = none)
 
   std::unique_ptr<fgvk::Ctx> fgCtx;
   std::unique_ptr<fgvk::FgVkEngine> fg;
@@ -178,7 +181,17 @@ void VkSr::init(const LUID& luid, HANDLE fenceNt, const std::string& modelDir, c
                 HANDLE fgFenceNt, int queueMode) {
   Impl& d = *d_;
   d.log = std::move(log);
+  d.c.coopMatGate = [&d](VkPhysicalDevice pd) {
+    if (d.srPath != "auto") return d.srPath == "matrix";
+    const std::string key = gpucheck::deviceKey(pd);
+    const auto all = gpucheck::loadResults(gpucheck::resultPath());
+    if (const auto* e = gpucheck::find(all, key, gpucheck::shaderHash(d.srSpvDir))) d.check = *e;
+    return d.check.sr == "matrix";
+  };
   d.c.init(&luid, queueMode);
+  d.logf("VkSr: SR path %s (%s%s%s)", d.c.useCoopMat ? "matrix" : "compat", d.srPath.c_str(),
+         d.srPath != "auto" ? "" : d.check.key.empty() ? ", GPU not checked yet" : ", checked",
+         d.check.reason.empty() ? "" : (": " + d.check.reason).c_str());
   d.logf("VkSr: queue family %u (%s), global priority %s", d.c.qfam,
          d.c.computeOnlyQueue ? "async compute" : "graphics+compute", d.c.queuePriority);
 
@@ -227,6 +240,10 @@ void VkSr::init(const LUID& luid, HANDLE fenceNt, const std::string& modelDir, c
   if (!modelDir.empty() && !spvDir.empty()) initSr(modelDir, spvDir);
 }
 
+void VkSr::setSrPath(const std::string& path, const std::string& srSpvDir) {
+  d_->srPath = (path == "matrix" || path == "compat") ? path : "auto";
+  d_->srSpvDir = srSpvDir;
+}
 bool VkSr::hasIntDot() const { return d_ && d_->c.dev && d_->c.hasIntDot; }
 bool VkSr::srLoaded() const { return d_ && d_->srOn; }
 bool VkSr::fgLoaded() const { return d_ && d_->fgOn; }
@@ -241,7 +258,14 @@ void VkSr::initSr(const std::string& modelDir, const std::string& spvDir) {
     int32_t h[16] = {};
     mf.read((char*)h, sizeof h);
     if (!mf) kvkFail("cannot read %s", d.model.c_str());
-    d.botMode = h[11] ? 2 : 1;  // qat8 models: the int8 3x3
+    if (d.srPath == "auto" && d.check.sr == "none") kvkFail("SR does not work on this GPU: %s", d.check.reason.c_str());
+    bool matrix = d.c.useCoopMat;
+    if (matrix && d.srPath == "auto") {  // another model than the checked ones: other pipelines
+      const std::string mh = gpucheck::modelHash(d.model);
+      matrix = std::find(d.check.models.begin(), d.check.models.end(), mh) != d.check.models.end();
+      if (!matrix) d.logf("VkSr: this model was not checked yet: SR path compat");
+    }
+    d.botMode = !matrix ? 3 : h[11] ? 2 : 1;  // qat8 models: the int8 3x3
   }
   d.shared(0);  // loads the weights and builds the pipelines now (the worker thread), not on the first frame
   d.srGen++;
@@ -323,7 +347,7 @@ std::string VkSr::describe() const {
   const Model& m = d_->sh[0].m;
   char b[160];
   snprintf(b, sizeof b, "f4 %d, n_bot %d, sub %d, taa %d, mfsr_k %d, taps %d, 3x3 %s, inAa %d", m.f4, m.nBot, m.sub, m.taa, m.mfsrK,
-           m.taps, d_->botMode == 2 ? "int8" : "fp16", m.inAa);
+           m.taps, d_->botMode == 2 ? "int8" : d_->botMode == 3 ? "fp16 compat" : "fp16", m.inAa);
   return b;
 }
 

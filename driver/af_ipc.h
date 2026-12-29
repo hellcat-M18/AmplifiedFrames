@@ -22,6 +22,7 @@ struct DriverConfig {
   // sr (2026-12-05): 2x super-resolution, on its own switch on top of passthrough / copy_passthrough / fg (fg + sr: the
   // frame is generated at the app's resolution, then the generated and the real frame are both upscaled). The blend
   // modes ignore it.
+  std::string srPath = "auto";     // SR path: auto (gpu_check.json, af_gpu_check.h) | matrix | compat; restart to apply
   bool srEnabled = false;
   std::string srModel = "vass_1_3_tanfxaa";  // sr: <repo>/outputs/sr_native/<srModel> or <repo>/models/sr/<srModel> (2026-12-27: vass_1_3_tanfxaa = mfsr_k=2; prev vass_1_1_tanfxaa)
   // sr (2026-12-06): the output size, as a factor of the HMD driver's recommended eye size (SteamVR's 100 %). SR runs at

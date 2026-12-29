@@ -12,8 +12,8 @@ SteamVR のゲーム映像に、NN による**フレーム生成（2x）**と**�
 |---|---|
 | OS | Windows 11（64-bit） |
 | 接続 | Virtual Desktop Streamer（標準の場所にインストールされたもの）と SteamVR |
-| GPU | Vulkan 1.3 と、シェーダの 16-bit float / 8-bit int に対応したもの。超解像には `VK_KHR_cooperative_matrix` も必要 |
-| 動作確認済み | **Radeon RX 7800 XT のみ**。ほかの GPU（NVIDIA・Intel を含む）は未確認 |
+| GPU | Vulkan 1.3 と、シェーダの 16-bit float に対応したもの。フレーム生成には 8-bit 整数の内積命令も必要。`VK_KHR_cooperative_matrix` は、使えれば超解像が速くなりますが必須ではありません（[GPU の自動チェック](#gpu-の自動チェック)） |
+| 動作確認済み | **Radeon RX 7800 XT のみ**（matrix・compatibility とも）。ほかの GPU（NVIDIA・Intel、行列命令のない世代を含む）は未確認 |
 | ランタイム | Microsoft Visual C++ 2015-2022 再頒布可能パッケージ（x64） |
 
 Steam Link、ALVR、有線接続の HMD には対応していません。
@@ -42,6 +42,17 @@ Render Scale が 100% のとき、Upscaling は主にアンチエイリアスと
 
 GUI の起動中は、SteamVR 全体の解像度倍率を Render Scale の値に置き換え、GUI の終了時に元へ戻します。SteamVR が異常終了した場合などは戻らないことがあるので、そのときは SteamVR の設定で解像度を確認してください。
 
+### GPU の自動チェック
+
+GUI は起動時に、超解像の 2 つの計算方法をその GPU で実際に動かし、使うほうを決めます。
+
+- **matrix**：行列命令（`VK_KHR_cooperative_matrix`）を使う方法。正しく動き、互換モードより遅くないときに選びます。
+- **compatibility**：行列命令を使わない互換モード。画質はほぼ同じです。RX 7800 XT では、超解像の時間が matrix の約 2.1 ms に対して約 2.5 ms でした（片目 1920×1920 → 2712×2712、両目分）。
+
+チェックは初回と、グラフィックドライバや本ソフトの更新などで条件が変わったときだけ行い、数秒で終わります。SteamVR の起動中にチェックした場合、結果が使われるのは次に SteamVR を起動したときからです。
+
+結果は Options タブの GPU Compatibility に出ます。Check Again で再チェックでき、映像がおかしいときは SR Compute Path で方法を固定できます（SteamVR の再起動で反映）。GPU が対応していない機能は、理由を GUI に表示します。
+
 ### VRChat の推奨設定
 
 描画設定は**普段使っているもののままで、MSAA だけ無効**にしてください（Graphics 設定の Multisample Antialiasing を Disabled）。アンチエイリアスは Upscaling（VASS）が受け持つので、MSAA に使っていた GPU の負荷を減らせます。Upscaling を切って使うときは、MSAA を元に戻してください。
@@ -65,7 +76,7 @@ GUI の Options タブで **Disable** を押し、SteamVR を再起動します�
 - フレーム生成を使っているとき、映像が頭の動きとずれて見えること（姿勢ずれ）があります。以前修正しましたが、完全には消せていません。起きたときは、SteamVR のダッシュボードを一度開いて閉じると収まることがあります。
 - フレーム生成は 2x だけです。
 
-報告には GPU、ドライバの版、HMD、ゲーム名と、`%LOCALAPPDATA%\AmplifiedFrames` のログを添えてください。ログには PC 内のパスが含まれることがあるので、中身を見てから添付してください。
+報告には GPU、グラフィックドライバの版、HMD、ゲーム名と、`%LOCALAPPDATA%\AmplifiedFrames` のログを添えてください。ログには PC 内のパスが含まれることがあるので、中身を見てから添付してください。
 
 ## ビルド
 
@@ -92,6 +103,7 @@ python -m venv .venv
 
 ```powershell
 .\build\Release\af_interop_test.exe 60                                      # D3D11 と D3D12 の受け渡し
+.\build\Release\af_interop_test.exe --fgsrlive spire_1_7 vass_1_3_tanfxaa 1920 1920 2712 2712  # フレーム生成と超解像
 .\build\Release\af_srio_bench.exe --sr vass_1_3_tanfxaa --edge-load --sec 10  # 超解像
 .\.venv\Scripts\python .\gui\af_app.pyw --selftest
 ```

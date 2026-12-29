@@ -19,6 +19,7 @@ import os
 import queue
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -46,6 +47,7 @@ OPENVR_PATHS = LOCAL_APPDATA / "openvr" / "openvrpaths.vrpath"
 OPENVR_PATHS_BACKUP = LOCAL_APPDATA / "openvr" / "openvrpaths.vrpath.af_backup"
 AF_DIR = LOCAL_APPDATA / "AmplifiedFrames"
 CONFIG_PATH = AF_DIR / "config.json"
+GPU_CHECK_PATH = AF_DIR / "gpu_check.json"  # written by af_gpu_check.exe, read by the driver
 
 PIPES = {
     "vrcompositor": r"\\.\pipe\AmplifiedFrames_vrcompositor",
@@ -76,6 +78,50 @@ def installed_models(labels: dict[str, str], subdir: str, probe: str) -> list[st
     found = [k for k, v in labels.items() if (ROOT / "models" / subdir / probe.format(v)).exists()]
     return found or list(labels)
 
+
+# ---------------------------------------------------------------------------
+# GPU check (driver/af_gpu_check.h): which SR path works on this GPU
+# ---------------------------------------------------------------------------
+def run_gpu_check(cfg: dict, force: bool = False) -> tuple[int, str]:
+    """Runs af_gpu_check.exe (blocking; it returns at once when the stored result still fits this GPU, graphics driver
+    and shaders). Returns (exit code, output); 0 = gpu_check.json is up to date, 3 = another check is running."""
+    exe = PROXY_DRIVER_DIR / "bin" / "win64" / "af_gpu_check.exe"
+    names = [str(cfg.get("sr_model", DEFAULT_SR_MODEL)), *SR_MODEL_LABELS.values()]
+    models = [m for m in (ROOT / "models" / "sr" / n / "model.kvk" for n in dict.fromkeys(names)) if m.is_file()]
+    if not exe.is_file() or not models:
+        return 1, "af_gpu_check.exe or the SR models are missing"
+    cmd = [str(exe), "--spv", str(exe.parent / "kern_vk_spv"), *(["--force"] if force else [])]
+    for m in models:
+        cmd += ["--model", str(m)]
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+    return p.returncode, p.stdout.decode("utf-8", errors="replace").strip()
+
+
+def load_gpu_check() -> list[dict]:
+    try:
+        gpus = json.loads(GPU_CHECK_PATH.read_text(encoding="utf-8"))["gpus"]
+        return [g for g in gpus if isinstance(g, dict)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def describe_gpu(g: dict) -> str:
+    sr, why = g.get("sr"), str(g.get("reason", ""))
+    if sr == "matrix":
+        txt = "SR: matrix instructions"
+    elif sr == "compat":
+        txt = "SR: compatibility mode" + (f" ({why})" if why else "")
+    else:
+        txt = f"SR: not available ({why})"
+    return f"{g.get('name', 'GPU')}\n{txt}\n" + ("FG: available" if g.get("fg") else f"FG: not available ({g.get('fg_reason', '')})")
+
+
+SR_PATH_LABELS = {"auto": "auto", "matrix": "matrix", "compatibility": "compat"}
+SR_PATH_FROM_ID = {v: k for k, v in SR_PATH_LABELS.items()}
 
 SR_SCALE_PRESETS = ["100%", "75%", "50%", "25%"]
 DEFAULT_SR_INPUT_SCALE = 1.0
@@ -462,6 +508,7 @@ def load_config() -> dict:
         "fg_off_dashboard": False,
         "sr_enabled": True,
         "sr_model": DEFAULT_SR_MODEL,
+        "sr_path": "auto",
         "sr_input_scale": DEFAULT_SR_INPUT_SCALE,
         "sr_rcas": DEFAULT_SR_RCAS,
         "sr_jitter_enabled": True,
@@ -1069,6 +1116,9 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._suppress_auto_save = True
         self._restart_needed = False  # the driver was registered while SteamVR was running
         self._driver_problem = ""     # why it could not be registered at the start
+        self._gpu_problem = ""        # why FG or SR cannot run on this GPU
+        self._sr_unavailable = False
+        self._gpu_checking = False
 
         self._build_layout()
         self._sync_ui_from_config()
@@ -1417,8 +1467,20 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._check_row(sec, 4, "Show Performance HUD in VR (below view)", self.var_hud_overlay)
         self._check_row(sec, 5, "Enable SR Jitter (1 px)", self.var_sr_jitter, last=True)
 
+        # ---- GPU ----
+        sec = self._option_card(page, "GPU Compatibility", row=2)
+        self.lbl_gpu_check = self._label(sec, "")
+        self.lbl_gpu_check.configure(justify="left", wraplength=340)
+        self.lbl_gpu_check.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
+        self.btn_gpu_check = self._plain_button(sec, "Check Again", lambda: self.start_gpu_check(force=True), width=112,
+                                                size=13, fg="bg_input")
+        self.btn_gpu_check.grid(row=1, column=1, sticky="ne", padx=16, pady=(0, 8))
+        self.var_sr_path = ctk.StringVar(value="auto")
+        self._option_row(sec, 2, "SR Compute Path (restart SteamVR to apply)",
+                         self._option_menu(sec, list(SR_PATH_LABELS), self.var_sr_path, width=145))
+
         # ---- appearance ----
-        sec = self._option_card(page, "Appearance", row=2)
+        sec = self._option_card(page, "Appearance", row=3)
         self.var_accent_hex = ctk.StringVar(value=DEFAULT_ACCENT_HEX)
         body = ctk.CTkFrame(sec, fg_color="transparent")
         body.grid(row=1, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 14))
@@ -1461,7 +1523,7 @@ class AmplifiedFramesWindow(ctk.CTk):
             self._palette_btns[hex_code.upper()] = btn
 
         # ---- GPU assignment (planned) ----
-        sec = self._option_card(page, "GPU Assignment (Planned)", row=3)
+        sec = self._option_card(page, "GPU Assignment (Planned)", row=4)
         self._label(sec, "Offload FG / SR inference to a secondary GPU separate from the main rendering GPU.",
                     size=12, color="text_muted").grid(row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 8))
         self._option_row(sec, 2, "Inference GPU", ctk.CTkOptionMenu(
@@ -1525,6 +1587,8 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.var_exit_with_steamvr.set(bool(c.get("exit_with_steamvr", True)))
         self.var_hud_overlay.set(bool(c.get("hud_overlay_enabled", False)))
         self.var_sr_jitter.set(bool(c.get("sr_jitter_enabled", True)))
+        self.var_sr_path.set(SR_PATH_FROM_ID.get(str(c.get("sr_path")), "auto"))
+        self._show_gpu_check()
         raw_acc = str(c.get("ui_accent", DEFAULT_ACCENT_HEX))
         self.var_accent_hex.set(raw_acc if _hex_to_rgb(raw_acc) else DEFAULT_ACCENT_HEX)
 
@@ -1573,6 +1637,12 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.var_sr_scale_label.set(scale_label(parsed))
         self._on_setting_changed()
 
+    def _wanted_jitter_px(self) -> float:
+        """1 px with SR; 0 without it, also when SR cannot run on this GPU (the jitter alone would only shimmer)."""
+        c = self.cfg
+        no_sr = self._sr_unavailable and c.get("sr_path", "auto") == "auto"
+        return 1.0 if c.get("sr_enabled") and c.get("sr_jitter_enabled") and not no_sr else 0.0
+
     def _send_to_driver(self, msg: dict):
         for t in self.pipe_threads.values():
             if t.connected:
@@ -1590,7 +1660,8 @@ class AmplifiedFramesWindow(ctk.CTk):
         c["sr_input_scale"] = self._current_scale()
         c["sr_rcas"] = round(max(0.0, min(100.0, float(self.var_sr_rcas.get()))) / 100.0, 2)
         c["sr_jitter_enabled"] = bool(self.var_sr_jitter.get())
-        c["jitter_px"] = 1.0 if (c["sr_enabled"] and c["sr_jitter_enabled"]) else 0.0
+        c["sr_path"] = SR_PATH_LABELS.get(self.var_sr_path.get(), "auto")
+        c["jitter_px"] = self._wanted_jitter_px()
         c["fg_policy"] = self.var_fg_policy.get()
         c["fg_backend"] = self.var_fg_backend.get()
         c["fg_off_dashboard"] = bool(self.var_off_dash.get())
@@ -1630,10 +1701,14 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.lbl_drv_state.configure(text=desc, text_color=PALETTE["accent" if enabled else "status_warn"])
         if self._restart_needed and not (enabled and _is_process_running("vrserver.exe")):
             self._restart_needed = False
-        if enabled and not self._restart_needed:
+        if enabled and not self._restart_needed and not self._gpu_problem:
             self.driver_banner.grid_forget()
         else:
-            if enabled:
+            if enabled and self._gpu_problem:
+                self.driver_banner.configure(fg_color=PALETTE["danger_bg"])
+                self.lbl_driver_banner.configure(text=self._gpu_problem, text_color=PALETTE["danger_fg"], justify="left")
+                self.btn_driver_banner.grid_remove()
+            elif enabled:
                 self.driver_banner.configure(fg_color=PALETTE["bg_card"])
                 self.lbl_driver_banner.configure(text="Driver enabled. Restart SteamVR to start using it.",
                                                  text_color=PALETTE["text_primary"])
@@ -1662,6 +1737,49 @@ class AmplifiedFramesWindow(ctk.CTk):
             self._append_log(f"[App] {msg}")
         self._restart_needed = result == "registered"  # shown only while SteamVR is running
         self._driver_problem = msg if result == "blocked" else ""
+        self._refresh_status_indicators()
+
+    def start_gpu_check(self, force: bool = False):
+        """af_gpu_check.exe on its own thread (a few seconds for a new GPU, graphics driver or shaders, else under one)."""
+        if self._gpu_checking:
+            return
+        self._gpu_checking = True
+        self.btn_gpu_check.configure(state="disabled")
+        self._show_gpu_check()
+        cfg = dict(self.cfg)
+        threading.Thread(target=lambda: self.msg_q.put(("GPU_CHECK", "", run_gpu_check(cfg, force))), daemon=True).start()
+
+    def _on_gpu_check_done(self, code: int, out: str):
+        self._gpu_checking = False
+        self.btn_gpu_check.configure(state="normal")
+        for ln in out.splitlines():
+            self._append_log(f"[GPU check] {ln}")
+        self._show_gpu_check(problem="" if code in (0, 3) else (out.splitlines() or ["no output"])[-1])
+        jitter = self._wanted_jitter_px()
+        if (jitter > 0) != (float(self.cfg.get("jitter_px", 0.0)) > 0):
+            self.cfg["jitter_px"] = jitter
+            save_config(self.cfg)
+            self._send_to_driver(self.cfg)
+        if ": checking" in out and _is_process_running("vrserver.exe"):
+            self._append_log("[GPU check] The driver uses the new result from the next start of SteamVR.")
+
+    def _show_gpu_check(self, problem: str = ""):
+        gpus = load_gpu_check()
+        if self._gpu_checking:
+            txt = "Checking this GPU..."
+        else:
+            txt = "\n\n".join(describe_gpu(g) for g in gpus) or "Not checked yet. SR runs in compatibility mode."
+            if problem:
+                txt += f"\nThe check failed: {problem}"
+        self.lbl_gpu_check.configure(text=txt)
+        # the Main page's banner, only when no GPU of this PC can run it
+        lines = []
+        if gpus and not any(g.get("fg") for g in gpus):
+            lines.append(f"Frame Generation does not work on this GPU: {gpus[0].get('fg_reason', '')}")
+        self._sr_unavailable = bool(gpus) and not any(g.get("sr") in ("matrix", "compat") for g in gpus)
+        if self._sr_unavailable:
+            lines.append(f"Upscaling does not work on this GPU: {gpus[0].get('reason', '')}")
+        self._gpu_problem = "\n".join(lines)
         self._refresh_status_indicators()
 
     def _set_driver_enabled(self, enable: bool):
@@ -1748,6 +1866,8 @@ class AmplifiedFramesWindow(ctk.CTk):
                 if ok:
                     self._append_log(f"[SteamVR] Synced manifest ({msg})")
                 self._apply_render_scale()
+            elif kind == "GPU_CHECK":
+                self._on_gpu_check_done(*payload)
             elif kind == "HUD_READY":
                 self._vr_hud_overlay, self._vr_hud_handle = payload if payload else (None, None)
                 self._vr_hud_visible = False
@@ -1948,6 +2068,7 @@ def main():
         raise SystemExit(run_screenshots(out_dir))
     app = AmplifiedFramesWindow()
     app.auto_enable_driver()
+    app.start_gpu_check()
     app.mainloop()
 
 

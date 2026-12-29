@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -102,13 +103,17 @@ struct Ctx {
   float tsPeriod = 1;
   bool hasExecProps = false;
   bool hasIntDot = false;
+  bool useCoopMat = true;
   bool computeOnlyQueue = false;
   const char* queuePriority = "NORMAL";
   PFN_vkGetCalibratedTimestampsKHR fnCalibratedTs = nullptr;
 
   /** luid (8 bytes, optional): the device with this adapter LUID (the D3D side's), else the first discrete GPU.
-   *  queueMode: 0 = async compute, 1 = graphics+compute, -1 = env KVK_GFX_QUEUE (default async compute). */
-  void init(const void* luid = nullptr, int queueMode = -1) {
+   *  queueMode: 0 = async compute, 1 = graphics+compute, -1 = env KVK_GFX_QUEUE (default async compute).
+   *  wantCoopMat: false disables VK_KHR_cooperative_matrix extension/features (for non-CM paths). It is also off when
+   *  coopMatGate (optional, asked once the device is chosen) says no, or the device lacks what the shaders need. */
+  std::function<bool(VkPhysicalDevice)> coopMatGate;
+  void init(const void* luid = nullptr, int queueMode = -1, bool wantCoopMat = true) {
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = "kern_vk";
     ai.apiVersion = VK_API_VERSION_1_3;
@@ -136,6 +141,11 @@ struct Ctx {
       }
     }
     if (!phys) kvkFail("no Vulkan device%s", luid ? " with the D3D adapter's LUID" : "");
+    const std::string miss = missingFeatures(phys);
+    if (!miss.empty()) kvkFail("this GPU or its driver lacks %s", miss.c_str());
+    if (wantCoopMat && coopMatGate && !coopMatGate(phys)) wantCoopMat = false;
+    if (wantCoopMat && !coopMatUsable(inst, phys)) wantCoopMat = false;
+    useCoopMat = wantCoopMat;
     VkPhysicalDeviceProperties pr;
     vkGetPhysicalDeviceProperties(phys, &pr);
     tsPeriod = pr.limits.timestampPeriod;
@@ -185,23 +195,32 @@ struct Ctx {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     fcm.cooperativeMatrix = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    f13.pNext = &fcm;
+    void** pNextTail = &f13.pNext;
+    if (wantCoopMat) {
+      *pNextTail = &fcm;
+      pNextTail = &fcm.pNext;
+    }
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     f12.pNext = &f13; f11.pNext = &f12;
     f12.shaderFloat16 = VK_TRUE;
-    f12.shaderInt8 = VK_TRUE;  // botQ (int8 cooperative matrices)
     f12.timelineSemaphore = VK_TRUE;  // interop: the D3D11 shared fence
-    f12.vulkanMemoryModel = VK_TRUE;
-    f12.vulkanMemoryModelDeviceScope = VK_TRUE;
+    if (wantCoopMat) {
+      f12.shaderInt8 = VK_TRUE;  // botQ (int8 cooperative matrices)
+      f12.vulkanMemoryModel = VK_TRUE;
+      f12.vulkanMemoryModelDeviceScope = VK_TRUE;
+    }
     f11.storageBuffer16BitAccess = VK_TRUE;
     VkPhysicalDeviceVulkan13Features avail13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceFeatures2 avail2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     avail2.pNext = &avail13;
     vkGetPhysicalDeviceFeatures2(phys, &avail2);
     hasIntDot = avail13.shaderIntegerDotProduct == VK_TRUE;
-    f13.shaderIntegerDotProduct = hasIntDot ? VK_TRUE : VK_FALSE;
-    f13.subgroupSizeControl = VK_TRUE; f13.computeFullSubgroups = VK_TRUE;
+    f13.shaderIntegerDotProduct = hasIntDot ? VK_TRUE : VK_FALSE;  // FG (fg/vulkan) runs on this device too
+    if (wantCoopMat) {
+      f13.subgroupSizeControl = VK_TRUE;
+      f13.computeFullSubgroups = VK_TRUE;
+    }
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.features.shaderInt16 = VK_TRUE;  // the shaders declare Int16 (validation layer, 12/19)
     f2.features.shaderStorageImageExtendedFormats = VK_TRUE;  // MFSR's R16 luma ring (12/20)
@@ -209,7 +228,8 @@ struct Ctx {
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    std::vector<const char*> exts = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+    std::vector<const char*> exts;
+    if (wantCoopMat) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 #ifdef _WIN32
     exts.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
     exts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
@@ -228,7 +248,8 @@ struct Ctx {
           hasExecProps = true;
           exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
           fep.pipelineExecutableInfo = VK_TRUE;
-          fcm.pNext = &fep;
+          *pNextTail = &fep;
+          pNextTail = &fep.pNext;
         } else if (strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) {
           hasKhrGlobalPrio = true;
         } else if (strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) {
@@ -283,6 +304,64 @@ struct Ctx {
     vkGetPhysicalDeviceMemoryProperties(phys, &mem);
     if (hasKhrCalTs) fnCalibratedTs = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(dev, "vkGetCalibratedTimestampsKHR");
     else if (hasExtCalTs) fnCalibratedTs = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(dev, "vkGetCalibratedTimestampsEXT");
+  }
+
+  /** What every path needs and the device does not have ("" = all there). Only asks, creates nothing. */
+  static std::string missingFeatures(VkPhysicalDevice pd) {
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(pd, &pr);
+    if (pr.apiVersion < VK_API_VERSION_1_3) return "Vulkan 1.3";
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f11.pNext = &f12; f2.pNext = &f11;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    std::string s;
+    auto need = [&](VkBool32 have, const char* n) { if (!have) s += (s.empty() ? "" : ", ") + std::string(n); };
+    need(f12.shaderFloat16, "16-bit float shaders");
+    need(f12.timelineSemaphore, "timeline semaphores");
+    need(f11.storageBuffer16BitAccess, "16-bit storage buffers");
+    need(f2.features.shaderInt16, "16-bit integer shaders");
+    need(f2.features.shaderStorageImageExtendedFormats, "extended storage image formats");
+    return s;
+  }
+  static bool hasExtension(VkPhysicalDevice pd, const char* name) {
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ep(n);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, ep.data());
+    for (auto& e : ep) if (strcmp(e.extensionName, name) == 0) return true;
+    return false;
+  }
+  /** The device reports what entryCM / botCM / headCM use: 16x16x16 f16 x f16 + f32 in a 32-wide subgroup. Reported is
+   *  not proven (driver/af_gpu_check.h). */
+  static bool coopMatUsable(VkInstance inst, VkPhysicalDevice pd) {
+    if (!hasExtension(pd, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) return false;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f13.pNext = &fc; f12.pNext = &f13; f2.pNext = &f12;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    if (!fc.cooperativeMatrix || !f12.shaderInt8 || !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope ||
+        !f13.subgroupSizeControl || !f13.computeFullSubgroups) return false;
+    VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &p13;
+    vkGetPhysicalDeviceProperties2(pd, &p2);
+    if (p13.minSubgroupSize > 32 || p13.maxSubgroupSize < 32 ||
+        !(p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) return false;
+    auto fn = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+        inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    uint32_t n = 0;
+    if (!fn || fn(pd, &n, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkCooperativeMatrixPropertiesKHR> v(n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+    fn(pd, &n, v.data());
+    for (auto& m : v)
+      if (m.MSize == 16 && m.NSize == 16 && m.KSize == 16 && m.scope == VK_SCOPE_SUBGROUP_KHR &&
+          m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+          m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) return true;
+    return false;
   }
 
   // VK_KHR_cooperative_matrix shapes (M x N x K, A/B/C/result types) the device offers
@@ -428,8 +507,8 @@ struct Model {
   uint32_t mulAdd(int r, int l) const { return qMulAdd + (uint32_t)(r * nBot + l) * 2 * f4; }
 };
 
-static const char* kPasses[] = {"load", "warpHist", "diff", "entry", "entryCM", "bot", "botCM", "botQ", "head", "headCM", "filterRcas"};
-enum { P_LOAD, P_WARP, P_DIFF, P_ENTRY, P_ENTRYCM, P_BOT, P_BOTCM, P_BOTQ, P_HEAD, P_HEADCM, P_FILTER, P_N };
+static const char* kPasses[] = {"load", "warpHist", "diff", "entry", "entryCM", "entryH", "bot", "botCM", "botQ", "botH", "head", "headCM", "headH", "filterRcas"};
+enum { P_LOAD, P_WARP, P_DIFF, P_ENTRY, P_ENTRYCM, P_ENTRYH, P_BOT, P_BOTCM, P_BOTQ, P_BOTH, P_HEAD, P_HEADCM, P_HEADH, P_FILTER, P_N };
 static const int kBufBindings = 16;
 static const int kBindings = 26;  // + 24 prmR (sampled 2D array), 25 prmW (storage 2D array, RGBA16F)
 static uint32_t asU(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -492,7 +571,7 @@ struct Shared {
   VkSampler linSamp = VK_NULL_HANDLE;
   uint32_t headWHOff = 0;
   bool out8 = true;
-  int botMode = 1;  // 0: scalar, 1: cm, 2: int8 (qat8 models, botQ)
+  int botMode = 1;  // 0: scalar, 1: cm, 2: int8 (qat8 models, botQ), 3: half (non-CM fp16)
   bool directIn = false, directOut = false, noLoad = false;
   VkDescriptorSetLayout dsl{};
   VkPipelineLayout pl{};
@@ -519,6 +598,7 @@ struct Shared {
     auto getStats = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(c->dev, "vkGetPipelineExecutableStatisticsKHR");
     if (!getExecs || !getStats) return;
     for (int i = 0; i < P_N; i++) {
+      if (!pipe[i]) continue;
       VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
       pi.pipeline = pipe[i];
       uint32_t ne = 0;
@@ -558,11 +638,13 @@ struct Shared {
     if (m.inAa) noLoad = false;  // load applies input AA into ring/img
     if (m.mfsrK) {
       noLoad = false;  // load also writes the raw input ring
-      if (botMode != 1) kvkFail("MFSR models need the cooperative matrix path (KVK_BOT=cm)");
+      if (botMode != 1 && botMode != 3) kvkFail("MFSR models need cooperative matrix or half path (KVK_BOT=cm|half)");
       if (m.mfsrK > 5 || m.sub != 1 || m.taa) kvkFail("MFSR: K <= 5, sub 1, no TAA");
     }
     if (m.f4 != 16 && m.f4 != 32) kvkFail("shaders are built for F4 16 / 32, model has %d", m.f4);
+    if (botMode == 3 && (m.botBase % 8 != 0)) kvkFail("half path requires 8-element aligned botBase (got %u)", m.botBase);
     if (botMode == 2 && !m.q8) kvkFail("int8 needs a qat8 model");
+    if ((botMode == 1 || botMode == 2) && !c->useCoopMat) kvkFail("cooperative matrices are off or not usable on this device");
     std::string fdir = spvDir + "/f" + std::to_string(m.f4);
     if (std::ifstream(fdir + "/load.spv")) spvDir = fdir;
     // Ensure head bias has padding to 16-channel blocks for headCM
@@ -572,37 +654,48 @@ struct Shared {
     if (m.headB + headBPad > wf.size()) wf.resize(m.headB + headBPad, 0.0f);
     wts = c->buffer(wf.size() * 4, false);
     c->upload(wts, wf.data(), wf.size() * 4);
-    headWHOff = (uint32_t)m.w.size();
+    headWHOff = (uint32_t)((m.w.size() + 7) / 8 * 8);
     std::vector<uint16_t> wh(headWHOff + (size_t)nHeadBlk * 16 * m.f4, 0);
     for (size_t i = 0; i < m.w.size(); i++) wh[i] = toHalf(m.w[i]);
     // Transpose entry [ch][in16][out F4] -> [ch][out F4][in16] for ColMajor MatB loads.
-    int nEntryCh = m.cin / 16;
-    for (int ch = 0; ch < nEntryCh; ch++) {
-      uint32_t off = m.entryW + (uint32_t)(ch * 16 * m.f4);
-      for (int ci = 0; ci < 16; ci++)
-        for (int co = 0; co < m.f4; co++)
-          wh[off + co * 16 + ci] = toHalf(m.w[off + ci * m.f4 + co]);
+    // Non-CM half path (botMode == 3) keeps [ch][in16][out F4] so out-channel vector loads are contiguous.
+    if (botMode != 3) {
+      int nEntryCh = m.cin / 16;
+      for (int ch = 0; ch < nEntryCh; ch++) {
+        uint32_t off = m.entryW + (uint32_t)(ch * 16 * m.f4);
+        for (int ci = 0; ci < 16; ci++)
+          for (int co = 0; co < m.f4; co++)
+            wh[off + co * 16 + ci] = toHalf(m.w[off + ci * m.f4 + co]);
+      }
     }
-    // Transpose head [in F4][po] -> [blk][out16][in F4] at headWHOff.
+    // Head weights at headWHOff:
+    //   CM path: [blk][out16][in F4] for ColMajor MatB loads.
+    //   Non-CM half path (botMode == 3): [blk][in F4][out16] so out-channel Half8 loads are contiguous.
     for (int blk = 0; blk < nHeadBlk; blk++) {
       for (int ci = 0; ci < m.f4; ci++)
         for (int co = 0; co < 16; co++) {
           int pc = blk * 16 + co;
-          wh[headWHOff + (blk * 16 + co) * m.f4 + ci] = (pc < m.po) ? toHalf(m.w[m.headW + ci * m.po + pc]) : 0;
+          uint16_t v = (pc < m.po) ? toHalf(m.w[m.headW + ci * m.po + pc]) : 0;
+          if (botMode == 3) wh[headWHOff + (blk * m.f4 + ci) * 16 + co] = v;
+          else wh[headWHOff + (blk * 16 + co) * m.f4 + ci] = v;
         }
     }
     // Transpose bot 3x3 matrices [tap][in][out] -> [tap][out][in] so CooperativeMatrixB ColumnMajor loads are vectorized.
-    for (int r = 0; r < m.nR; r++) {
-      for (int l = 0; l < m.nBot; l++) {
-        uint32_t base = m.bot(r, l);
-        for (int t = 0; t < 9; t++) {
-          uint32_t off = base + (uint32_t)(t * m.f4 * m.f4);
-          for (int ci = 0; ci < m.f4; ci++)
-            for (int co = 0; co < m.f4; co++)
-              wh[off + co * m.f4 + ci] = toHalf(m.w[off + ci * m.f4 + co]);
+    // Non-CM half path (botMode == 3) keeps [tap][in][out] so out-channel vector loads are contiguous.
+    if (botMode != 3) {
+      for (int r = 0; r < m.nR; r++) {
+        for (int l = 0; l < m.nBot; l++) {
+          uint32_t base = m.bot(r, l);
+          for (int t = 0; t < 9; t++) {
+            uint32_t off = base + (uint32_t)(t * m.f4 * m.f4);
+            for (int ci = 0; ci < m.f4; ci++)
+              for (int co = 0; co < m.f4; co++)
+                wh[off + co * m.f4 + ci] = toHalf(m.w[off + ci * m.f4 + co]);
+          }
         }
       }
     }
+    if (wh.size() % 8 != 0) wh.resize((wh.size() + 7) / 8 * 8, 0);
     wtsH = c->buffer(wh.size() * 2, false);
     c->upload(wtsH, wh.data(), wh.size() * 2);
     // int8 bot weights (qat8): the file's int values [layer][tap][out][in], 4 per uint
@@ -679,6 +772,14 @@ struct Shared {
     VkSpecializationInfo si{12, me, sizeof(spec), spec};
     const bool wantStats = c->hasExecProps && getenv("KVK_STATS") && atoi(getenv("KVK_STATS")) != 0;
     for (int i = 0; i < P_N; i++) {
+      const bool isCmPass = (i == P_ENTRYCM || i == P_BOTCM || i == P_BOTQ || i == P_HEADCM);
+      const bool isHalfPass = (i == P_ENTRYH || i == P_BOTH || i == P_HEADH);
+      const bool isScalarPass = (i == P_ENTRY || i == P_BOT || i == P_HEAD);
+      // only this mode's passes: a pipeline that is not used can still fail or crash in a driver
+      if (isHalfPass && botMode != 3) continue;
+      if (isScalarPass && botMode != 0) continue;
+      if (isCmPass && (botMode == 0 || botMode == 3)) continue;
+      if ((i == P_BOTQ && botMode != 2) || (i == P_BOTCM && botMode != 1)) continue;
       auto code = readFile(spvDir + "/" + kPasses[i] + ".spv");
       VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
       smi.codeSize = code.size(); smi.pCode = (const uint32_t*)code.data();
@@ -689,7 +790,7 @@ struct Shared {
       // the cooperative matrix pass: one wave32 subgroup per workgroup
       VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
       rss.requiredSubgroupSize = 32;
-      bool needWave32 = (i == P_BOTCM || i == P_BOTQ || i == P_ENTRYCM || i == P_HEADCM);
+      bool needWave32 = isCmPass;
       cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, needWave32 ? &rss : nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, kPasses[i], &si};
       cpi.layout = pl;
       VK(vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe[i]));
@@ -703,21 +804,41 @@ struct Shared {
     q.wOff = m.entryW; q.bOff = m.entryB; q.aOff = m.entryA;
     if (botMode == 2) q.pad1 = asU(1.0f / m.w[m.qScale]);
   }
-  // bot layer l at r index ri: its pass, its push-constant offsets, rows per workgroup
-  int botParams(PC& q, int ri, int l, uint32_t& rows) const {
+  int entryPass(uint32_t qw, uint32_t qh, uint32_t& gx, uint32_t& gy) const {
+    auto cdiv = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
+    if (botMode == 3) { gx = cdiv(qw, 16); gy = cdiv(qh, 8); return P_ENTRYH; }
+    if (botMode >= 1) { gx = cdiv(qw, 16); gy = qh; return P_ENTRYCM; }
+    gx = cdiv(qw, 8); gy = cdiv(qh, 8); return P_ENTRY;
+  }
+  // bot layer l at r index ri: its pass, its push-constant offsets, tile size (cols x rows) and z groups per workgroup
+  int botParams(PC& q, int ri, int l, uint32_t& rows, uint32_t* colsOut = nullptr, uint32_t* gzOut = nullptr) const {
     static uint32_t botRows = getenv("KVK_BOT_ROWS") ? atoi(getenv("KVK_BOT_ROWS")) : 4;
     q.wOff = m.bot(ri, l); q.bOff = q.wOff + 9 * m.f4 * m.f4; q.aOff = q.bOff + m.f4;
+    if (gzOut) *gzOut = 1;
+    if (botMode == 3) {
+      if (colsOut) *colsOut = 16;
+      rows = 8;
+      return P_BOTH;
+    }
     if (botMode == 2) {
       q.wOff = (uint32_t)(l * 9 * m.f4 * m.f4 / 4);
       q.bOff = m.mulAdd(ri, l); q.pad1 = q.bOff + m.f4;
       q.pad0 = asU(m.w[m.qScale + l + 1]);
       q.pad2 = (l == m.nBot - 1) ? 1u : 0u;
       static uint32_t qRows = getenv("KVK_BOTQ_ROWS") ? atoi(getenv("KVK_BOTQ_ROWS")) : 4;
+      if (colsOut) *colsOut = 16;
       rows = qRows;  // BOTQ_ROWS of the botQ shader
       return P_BOTQ;
     }
+    if (colsOut) *colsOut = (botMode == 1) ? 16 : 8;
     rows = botMode == 1 ? botRows : 8;
     return botMode == 1 ? P_BOTCM : P_BOT;
+  }
+  int headPass(uint32_t qw, uint32_t qh, uint32_t& gx, uint32_t& gy) const {
+    auto cdiv = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
+    if (botMode == 3) { gx = cdiv(qw, 16); gy = cdiv(qh, 8); return P_HEADH; }
+    if (botMode >= 1) { gx = cdiv(qw, 16); gy = qh; return P_HEADCM; }
+    gx = cdiv(qw, 8); gy = cdiv(qh, 8); return P_HEAD;
   }
 };
 
@@ -943,12 +1064,12 @@ struct Engine {
     const Model& m = s->m;
     PC p = pc();
     preFrame(cb);
-    auto run = [&](int pass, int xp, const char* name, PC q, uint32_t gx, uint32_t gy) {
+    auto run = [&](int pass, int xp, const char* name, PC q, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
       if (ts) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts, tsBase + 2 * (uint32_t)names.size());
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe[pass]);
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &set[ringCur][xp][cur], 0, nullptr);
       vkCmdPushConstants(cb, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &q);
-      vkCmdDispatch(cb, gx, gy, 1);
+      vkCmdDispatch(cb, gx, gy, gz);
       barrier(cb);
       if (ts) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts, tsBase + 2 * (uint32_t)names.size() + 1);
       names.push_back(name);
@@ -959,21 +1080,23 @@ struct Engine {
     if (p.histOn) run(P_DIFF, 0, "diff", p, cdiv(W, 16), cdiv(H, 16));
     PC q = p;
     s->entryParams(q);
-    if (s->botMode >= 1) run(P_ENTRYCM, 1, "entry", q, cdiv(qw, 16), qh);
-    else run(P_ENTRY, 1, "entry", q, cdiv(qw, 8), cdiv(qh, 8));  // xout = X[0] (XQ[0] for int8)
+    uint32_t egx, egy;
+    int ePass = s->entryPass(qw, qh, egx, egy);
+    run(ePass, 1, "entry", q, egx, egy);  // xout = X[0] (XQ[0] for int8)
     int xp = 0;  // xout = X[0] after entry
     static int stopAt = getenv("KVK_STOP") ? atoi(getenv("KVK_STOP")) : 1 << 30;  // debug: only the first k bot layers
     for (int l = 0; l < std::min(m.nBot, stopAt); l++) {
       q = p;
-      uint32_t rows;
-      int pass = s->botParams(q, rIndex, l, rows);
-      run(pass, xp, ("bot" + std::to_string(l)).c_str(), q, pass == P_BOT ? cdiv(qw, 8) : cdiv(qw, 16), cdiv(qh, rows));
+      uint32_t cols, rows, gz;
+      int pass = s->botParams(q, rIndex, l, rows, &cols, &gz);
+      run(pass, xp, ("bot" + std::to_string(l)).c_str(), q, cdiv(qw, cols), cdiv(qh, rows), gz);
       xp ^= 1;
     }
     q = p;
     q.wOff = m.headW; q.bOff = m.headB; q.pad0 = s->headWHOff;
-    if (s->botMode >= 1) run(P_HEADCM, xp, "head", q, cdiv(qw, 16), qh);
-    else run(P_HEAD, xp, "head", q, cdiv(qw, 8), cdiv(qh, 8));
+    uint32_t hgx, hgy;
+    int hPass = s->headPass(qw, qh, hgx, hgy);
+    run(hPass, xp, "head", q, hgx, hgy);
     q = p;
     q.pad0 = asU(rcasBoost);
     run(P_FILTER, 0, "filterRcas", q, cdiv(OW, 30), cdiv(OH, 30));  // FA 32 - apron
@@ -1007,7 +1130,7 @@ static std::vector<std::string> recordEyes(VkCommandBuffer cb, std::vector<Engin
   const Model& m = s->m;
   for (auto& e : es) e.preFrame(cb);
   auto cdiv = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
-  auto runGroup = [&](int pass, const char* name, auto makePc, auto makeXp, uint32_t gx, uint32_t gy, bool needBar = true) {
+  auto runGroup = [&](int pass, const char* name, auto makePc, auto makeXp, uint32_t gx, uint32_t gy, bool needBar = true, uint32_t gz = 1) {
     uint32_t k = (uint32_t)names.size();
     if (ts) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts, tsBase + 2 * k);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe[pass]);
@@ -1017,7 +1140,7 @@ static std::vector<std::string> recordEyes(VkCommandBuffer cb, std::vector<Engin
       int xp = makeXp(e);
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &e.set[e.ringCur][xp][e.cur], 0, nullptr);
       vkCmdPushConstants(cb, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &q);
-      vkCmdDispatch(cb, gx, gy, 1);
+      vkCmdDispatch(cb, gx, gy, gz);
     }
     if (needBar) barrier(cb);
     if (ts) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts, tsBase + 2 * k + 1);
@@ -1044,9 +1167,11 @@ static std::vector<std::string> recordEyes(VkCommandBuffer cb, std::vector<Engin
                            cdiv(e0.OW, 16), cdiv(e0.OH, 8));
     if (p0.histOn) runGroup(P_DIFF, "diff", [](const Engine& e) { return e.pc(); }, [](const Engine&) { return 0; },
                             cdiv(e0.W, 16), cdiv(e0.H, 16));
-    runGroup(s->botMode >= 1 ? P_ENTRYCM : P_ENTRY, "entry",
+    uint32_t egx, egy;
+    int ePass = s->entryPass(e0.qw, e0.qh, egx, egy);
+    runGroup(ePass, "entry",
              [s](const Engine& e) { PC q = e.pc(); s->entryParams(q); return q; }, [](const Engine&) { return 1; },
-             s->botMode >= 1 ? cdiv(e0.qw, 16) : cdiv(e0.qw, 8), s->botMode >= 1 ? e0.qh : cdiv(e0.qh, 8));
+             egx, egy);
   } else {
     for (int i = 0; i < eyes; i++) {
       Engine& e = es[i];
@@ -1056,29 +1181,30 @@ static std::vector<std::string> recordEyes(VkCommandBuffer cb, std::vector<Engin
       if (p.histOn) runEye(i, P_DIFF, 0, "diff", p, cdiv(e.W, 16), cdiv(e.H, 16));
       PC q = p;
       s->entryParams(q);
-      runEye(i, s->botMode >= 1 ? P_ENTRYCM : P_ENTRY, 1, "entry", q,
-             s->botMode >= 1 ? cdiv(e.qw, 16) : cdiv(e.qw, 8),
-             s->botMode >= 1 ? e.qh : cdiv(e.qh, 8));
+      uint32_t egx, egy;
+      int ePass = s->entryPass(e.qw, e.qh, egx, egy);
+      runEye(i, ePass, 1, "entry", q, egx, egy);
     }
   }
   int xp = 0;
   for (int l = 0; l < m.nBot; l++) {
     int curXp = xp;
     PC q0 = e0.pc();
-    uint32_t rows;
-    int pass = s->botParams(q0, e0.rIndex, l, rows);
+    uint32_t cols, rows, gz;
+    int pass = s->botParams(q0, e0.rIndex, l, rows, &cols, &gz);
     runGroup(pass, ("bot" + std::to_string(l)).c_str(),
              [&](const Engine& e) { PC q = e.pc(); uint32_t r_; s->botParams(q, e.rIndex, l, r_); return q; },
              [curXp](const Engine&) { return curXp; },
-             pass == P_BOT ? cdiv(e0.qw, 8) : cdiv(e0.qw, 16), cdiv(e0.qh, rows));
+             cdiv(e0.qw, cols), cdiv(e0.qh, rows), true, gz);
     xp ^= 1;
   }
   int headXp = xp;
-  runGroup(s->botMode >= 1 ? P_HEADCM : P_HEAD, "head",
+  uint32_t hgx, hgy;
+  int hPass = s->headPass(e0.qw, e0.qh, hgx, hgy);
+  runGroup(hPass, "head",
            [&](const Engine& e) { PC q = e.pc(); q.wOff = m.headW; q.bOff = m.headB; q.pad0 = s->headWHOff; return q; },
            [headXp](const Engine&) { return headXp; },
-           s->botMode >= 1 ? cdiv(e0.qw, 16) : cdiv(e0.qw, 8),
-           s->botMode >= 1 ? e0.qh : cdiv(e0.qh, 8));
+           hgx, hgy);
   runGroup(P_FILTER, "filterRcas", [](const Engine& e) { PC q = e.pc(); q.pad0 = asU(e.rcasBoost); return q; },
            [](const Engine&) { return 0; }, cdiv(e0.OW, 30), cdiv(e0.OH, 30), !s->directOut);
   return names;

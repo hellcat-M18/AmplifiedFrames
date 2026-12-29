@@ -260,6 +260,118 @@ static bool runFg(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::string
   return bad == 0;
 }
 
+// FG and SR together on a moving picture (--fgsrlive, 2026-12-29), no reference files: every frame is interpolated and
+// upscaled in one submit, then the real frame is upscaled, as the bridge does. Both outputs are compared with the same
+// picture drawn at the output size (the generated one at the half way position); the still frame is the baseline. Run it
+// with AF_SR_PATH=matrix and =compat, and compare the two dumps.
+static bool runFgSrLive(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::string& fgModel, const std::string& srDir,
+                        UINT w, UINT h, UINT ow, UINT oh, bool bgra, const std::string& dump) {
+  D3D12Stage st;
+  if (!st.init(dev, [](const char* m) { printf("  [stage] %s\n", m); })) return false;
+  ComPtr<ID3D11DeviceContext4> ctx4;
+  ctx->QueryInterface(IID_PPV_ARGS(&ctx4));
+  const DXGI_FORMAT tless = bgra ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+  ComPtr<ID3D11Texture2D> ring[2][2], outTex[2], mid[2], staging;
+  HANDLE ringNt[2][2] = {}, outNt[2] = {}, midNt[2] = {};
+  auto make = [&](UINT tw, UINT th, UINT bind, ComPtr<ID3D11Texture2D>& t, HANDLE& nt) {
+    D3D11_TEXTURE2D_DESC td{tw, th, 1, 1, tless, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0,
+                            D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE};
+    ComPtr<IDXGIResource1> r1;
+    return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &t)) && SUCCEEDED(t.As(&r1)) &&
+           SUCCEEDED(r1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &nt));
+  };
+  for (int e = 0; e < 2; e++) {
+    for (int p = 0; p < 2; p++)
+      if (!make(w, h, D3D11_BIND_SHADER_RESOURCE, ring[e][p], ringNt[e][p])) return false;
+    if (!make(ow, oh, D3D11_BIND_UNORDERED_ACCESS, outTex[e], outNt[e]) ||
+        !make(w, h, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, mid[e], midNt[e])) return false;
+  }
+  D3D11_TEXTURE2D_DESC sd{ow, oh, 1, 1, tless, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+  if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) return false;
+  auto target = st.open(ringNt, outNt, w, h, ow, oh, bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, midNt, 1);
+  if (!target) return false;
+  st.startFg(fgModel, -1.0f, "vulkan");
+  st.startSr(srDir);
+  const auto t0 = std::chrono::steady_clock::now();
+  while ((!st.srReady() || !st.fgReady()) && !st.srFailed() && !st.fgFailed()) {
+    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) { printf("  loading timed out\n"); return false; }
+    Sleep(10);
+  }
+  if (!st.srReady() || !st.fgReady()) { printf("  not ready: sr %d fg %d\n", st.srReady(), st.fgReady()); return false; }
+
+  const double stepX = 6.0, stepY = 2.0;  // input px per frame
+  // smooth waves and slanted stripes with soft edges; s = samples per input px
+  auto draw = [&](std::vector<uint32_t>& img, UINT iw, UINT ih, double frameNo) {
+    img.resize((size_t)iw * ih);
+    for (UINT y = 0; y < ih; y++)
+      for (UINT x = 0; x < iw; x++) {
+        const double u = (x + 0.5) * w / iw + stepX * frameNo, v = (y + 0.5) * h / ih + stepY * frameNo;
+        const double a = 0.5 + 0.35 * std::sin(u * 0.021 + 0.5 * std::sin(v * 0.013)), c = 0.5 + 0.35 * std::sin(v * 0.017 + u * 0.005);
+        const double s = 0.5 + 0.5 * std::tanh(std::sin(u * 0.05 + v * 0.02) * 10.0);
+        const uint32_t p0 = (uint32_t)(255 * (0.25 + 0.6 * a * s)), p1 = (uint32_t)(255 * (0.2 + 0.7 * c)), p2 = (uint32_t)(255 * (0.8 - 0.5 * a));
+        img[(size_t)y * iw + x] = p0 | (p1 << 8) | (p2 << 16) | 0xff000000u;
+      }
+  };
+  std::vector<uint32_t> img, got[2], want[2];
+  const float toPrev[2][9] = {{1, 0, (float)(stepX * ow / w), 0, 1, (float)(stepY * oh / h), 0, 0, 1},
+                              {1, 0, (float)(stepX * ow / w), 0, 1, (float)(stepY * oh / h), 0, 0, 1}};
+  auto read = [&](std::vector<uint32_t>& o) {
+    ctx->CopyResource(staging.Get(), outTex[1].Get());
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+    o.resize((size_t)ow * oh);
+    for (UINT y = 0; y < oh; y++) memcpy(&o[(size_t)y * ow], (const uint8_t*)m.pData + (size_t)y * m.RowPitch, ow * 4);
+    ctx->Unmap(staging.Get(), 0);
+    return true;
+  };
+  const int frames = 12;
+  for (int k = 0; k < frames; k++) {
+    draw(img, w, h, k);
+    for (int e = 0; e < 2; e++) ctx->UpdateSubresource(ring[e][k & 1].Get(), 0, nullptr, img.data(), w * 4, 0);
+    for (int pass = k ? 0 : 1; pass < 2; pass++) {  // generated (from the second frame on), then real
+      st.setSrMotion(toPrev, k == 0);
+      const uint64_t v1 = st.nextValue(), v2 = st.nextValue();
+      ctx4->Signal(st.fence11(), v1);
+      ctx->Flush();
+      const bool ok = pass == 0 ? st.interpolate(*target, k & 1, 0.5f, v1, v2) : st.upscaleRing(*target, k & 1, v1, v2);
+      if (!ok || !st.lastSubmittedSr()) { printf("  frame %d pass %d failed\n", k, pass); return false; }
+      ctx4->Wait(st.fence11(), v2);
+      ctx->Flush();
+      if (k == frames - 1 && !read(got[pass])) return false;
+    }
+  }
+  draw(want[0], ow, oh, frames - 1.5);
+  draw(want[1], ow, oh, frames - 1);
+  double mean[2] = {};
+  for (int p = 0; p < 2; p++) {
+    double s = 0, n = 0;
+    for (UINT y = oh / 16; y < oh - oh / 16; y++)
+      for (UINT x = ow / 16; x < ow - ow / 16; x++)
+        for (int c = 0; c < 3; c++, n++)
+          s += std::abs((int)((got[p][(size_t)y * ow + x] >> (8 * c)) & 255) - (int)((want[p][(size_t)y * ow + x] >> (8 * c)) & 255));
+    mean[p] = s / n;
+  }
+  double noFg = 0, cnt = 0;  // the real frame against the generated one's target: what no interpolation would give
+  for (size_t i = 0; i < got[1].size(); i++)
+    for (int c = 0; c < 3; c++, cnt++) noFg += std::abs((int)((got[1][i] >> (8 * c)) & 255) - (int)((want[0][i] >> (8 * c)) & 255));
+  noFg /= cnt;
+  printf("  %ux%u -> %ux%u%s: generated mean |err| %.3f/255 (the real frame there: %.3f), real %.3f/255\n", w, h, ow, oh,
+         bgra ? " BGRA" : "", mean[0], noFg, mean[1]);
+  double fgMs = 0, srMs = 0;
+  st.lastFgOnlyMs(fgMs);
+  st.lastSrOnlyMs(srMs);
+  printf("  GPU, last frame: fg %.3f ms, sr %.3f ms (unpaced clocks)\n", fgMs, srMs);
+  if (!dump.empty())
+    if (FILE* f = fopen(dump.c_str(), "wb")) {
+      for (auto& g : got) fwrite(g.data(), 4, g.size(), f);
+      fclose(f);
+    }
+  st.shutdown();
+  for (auto& r2 : ringNt) for (HANDLE x : r2) CloseHandle(x);
+  for (int e = 0; e < 2; e++) { CloseHandle(outNt[e]); CloseHandle(midNt[e]); }
+  return mean[0] < 3.0 && mean[1] < 3.0 && mean[0] < noFg * 0.6;
+}
+
 // fg reload (--fgreload, 2026-12-06): the eye size changes in SteamVR, the bridge's new size slot asks for another
 // capture name (another network size) every frame, and the stage drops the engine and loads it again for that size
 // after kFgReloadFrames frames. Then back to the first size: the first slot's Target adds its texture set again.
@@ -640,6 +752,28 @@ int main(int argc, char** argv) {
       return 2;
     const bool ok = runFgReload(dev.Get(), ctx.Get(), argv[2], (UINT)atoi(argv[3]), (UINT)atoi(argv[4]), argv[5],
                                 (UINT)atoi(argv[6]), (UINT)atoi(argv[7]));
+    printf(ok ? "OK\n" : "FAILED\n");
+    return ok ? 0 : 1;
+  }
+  //   af_interop_test --fgsrlive <fg model> <sr dir> <W> <H> <OW> <OH> [bgra] [dump <file>]
+  if (argc >= 8 && std::string(argv[1]) == "--fgsrlive") {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    ComPtr<IDXGIFactory6> f;
+    ComPtr<IDXGIAdapter1> ad;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&f))) ||
+        FAILED(f->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad))) ||
+        FAILED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx)))
+      return 2;
+    bool bgra = false;
+    std::string dump;
+    for (int i = 8; i < argc; i++) {
+      if (std::string(argv[i]) == "bgra") bgra = true;
+      else if (std::string(argv[i]) == "dump" && i + 1 < argc) dump = argv[++i];
+    }
+    const bool ok = runFgSrLive(dev.Get(), ctx.Get(), argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]),
+                                (UINT)atoi(argv[6]), (UINT)atoi(argv[7]), bgra, dump);
     printf(ok ? "OK\n" : "FAILED\n");
     return ok ? 0 : 1;
   }

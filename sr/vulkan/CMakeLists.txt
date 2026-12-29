@@ -19,9 +19,13 @@ file(MAKE_DIRECTORY ${SPV_DIR})
 set(SPVS)
 foreach(f 16 32)
   file(MAKE_DIRECTORY ${SPV_DIR}/f${f})
-  foreach(e load warpHist diff entry entryCM bot botCM botQ head headCM filterRcas)
+  foreach(e load warpHist diff entry entryCM entryH bot botCM botQ botH head headCM headH filterRcas)
+    set(EXTRA_DEFS)
+    if(e STREQUAL "botH" OR e STREQUAL "entryH" OR e STREQUAL "headH")
+      list(APPEND EXTRA_DEFS -DHALF_PACKED=1)
+    endif()
     add_custom_command(OUTPUT ${SPV_DIR}/f${f}/${e}.spv
-      COMMAND ${DXC} -spirv -T cs_6_6 -E ${e} -O3 -enable-16bit-types -HV 2021 -fspv-target-env=vulkan1.3 -DF4=${f} -I ${DXC_INC} ${SHADER} -Fo ${SPV_DIR}/f${f}/${e}.spv
+      COMMAND ${DXC} -spirv -T cs_6_6 -E ${e} -O3 -enable-16bit-types -HV 2021 -fspv-target-env=vulkan1.3 -DF4=${f} ${EXTRA_DEFS} -I ${DXC_INC} ${SHADER} -Fo ${SPV_DIR}/f${f}/${e}.spv
       DEPENDS ${SHADER} VERBATIM)
     list(APPEND SPVS ${SPV_DIR}/f${f}/${e}.spv)
   endforeach()

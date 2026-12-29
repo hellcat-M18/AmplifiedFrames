@@ -132,6 +132,7 @@ static void applyConfig(DriverConfig& c, const Json& j) {
   str("fg_model", c.fgModel);
   str("fg_backend", c.fgBackend);
   str("vk_queue", c.vkQueue);
+  str("sr_path", c.srPath);
   boolean("sr_enabled", c.srEnabled);
   str("sr_model", c.srModel);
   num("sr_out_scale", c.srOutScale);

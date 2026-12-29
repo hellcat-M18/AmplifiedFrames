@@ -73,6 +73,15 @@ add_custom_command(TARGET amplified_driver POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${AF_FG_VK_SPV}" "${DIST_DRIVER}/bin/win64/fg_vk_spv"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${DIST_DRIVER}/bin/win64/fg_vk_spv/_hlsl")
 
+# Which SR path works on this GPU (2026-12-29): started by the GUI, lives next to the DLL and its shaders
+add_executable(af_gpu_check driver/af_gpu_check.cpp)
+target_include_directories(af_gpu_check PRIVATE driver sr/vulkan engine/core)
+target_link_libraries(af_gpu_check Vulkan::Vulkan d3d11 dxgi)
+add_custom_command(TARGET af_gpu_check POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DRIVER}/bin/win64"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:af_gpu_check> "${DIST_DRIVER}/bin/win64/af_gpu_check.exe")
+add_dependencies(amplified_driver af_gpu_check)
+
 # D3D11 <-> D3D12 hand-over check (shared textures + shared fence, as d3d12_blend uses them)
 add_executable(af_interop_test driver/test/af_interop_test.cpp driver/af_d3d12_stage.cpp)
 target_link_libraries(af_interop_test af_engine af_vk_sr d3d11 d3d12 dxgi d3dcompiler)

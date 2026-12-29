@@ -1,0 +1,436 @@
+// af_gpu_check.exe (2026-12-29): finds out which SR path works on each GPU and writes gpu_check.json (af_gpu_check.h).
+// Started by the GUI. Without --force it does nothing when the stored result still fits.
+//   af_gpu_check [--force] [--out <json>] --spv <kern_vk_spv dir> --model <model.kvk> [--model ...]
+// Exit code: 0 = the file is up to date, 1 = failed (nothing usable written), 3 = another check is running.
+//
+// Each trial is a child process (--child compat|matrix), so that a crash or a hang in the graphics driver ends only that
+// child:
+//   compat  the plain fp16 path on a device without the extension, as the driver creates it: finishes, and the picture
+//           is close to a bilinear enlargement of the input
+//   matrix  the cooperative matrix pipelines with the driver's settings, then both paths on the same frames: the same
+//           picture, and not slower
+// "compat" is written before the matrix trial starts: if the whole PC goes down there, the next start does not try again.
+// AF_GPU_CHECK_FAULT=crash|hang|wrong|slow|compat|die makes a trial fail on purpose (tests; die = the parent ends during
+// the matrix trial).
+#include "kern_vk_engine.h"
+
+#include "af_gpu_check.h"
+
+#include <memory>
+
+using namespace af::gpucheck;
+
+namespace {
+
+constexpr DWORD kTimeoutMs = 45000;
+constexpr double kSlower = 1.03;  // matrix is kept unless it takes this much longer than compat
+
+std::string fault() {
+  const char* f = getenv("AF_GPU_CHECK_FAULT");
+  return f ? f : "";
+}
+
+struct Args {
+  bool force = false;
+  std::string out, spv, child, luid, result;
+  std::vector<std::string> models;
+};
+
+// ---- the trials -----------------------------------------------------------------------------------------------------
+
+/** A shaded scene with slanted edges and a disc, moved by (dx, dy). */
+std::vector<uint8_t> picture(uint32_t W, uint32_t H, float dx, float dy) {
+  std::vector<uint8_t> v((size_t)W * H * 4);
+  for (uint32_t y = 0; y < H; y++)
+    for (uint32_t x = 0; x < W; x++) {
+      const float u = (x + dx) / W, t = (y + dy) / H;
+      float r = 0.25f + 0.5f * u, g = 0.3f + 0.4f * t, b = 0.6f - 0.3f * u * t;
+      if (std::fmod(u * 6.0f + t * 2.0f + 8.0f, 1.0f) < 0.3f) { r *= 0.45f; g *= 0.55f; b *= 0.7f; }
+      const float cx = u - 0.55f, cy = t - 0.5f;
+      if (cx * cx + cy * cy < 0.04f) { r = 0.9f; g = 0.75f - 0.5f * t; b = 0.2f + 0.4f * u; }
+      uint8_t* p = &v[((size_t)y * W + x) * 4];
+      p[0] = (uint8_t)(r * 255.0f + 0.5f); p[1] = (uint8_t)(g * 255.0f + 0.5f); p[2] = (uint8_t)(b * 255.0f + 0.5f); p[3] = 255;
+    }
+  return v;
+}
+
+constexpr float kPanX = 1.5f, kPanY = 0.4f;
+
+void setMotion(Engine& e, int f) {
+  if (!e.s->m.mfsrK) return;
+  const float m[9] = {1, 0, kPanX, 0, 1, kPanY, 0, 0, 1};
+  auto halton = [](int i, int b) { double s = 1, r = 0; while (i > 0) { s /= b; r += s * (i % b); i /= b; } return r; };
+  e.setMfsr(m, f == 0, (float)(halton(f % 8 + 1, 2) - 0.5), (float)(halton(f % 8 + 1, 3) - 0.5));
+}
+
+std::vector<uint8_t> runFrame(Ctx& c, Engine& e, const std::vector<uint8_t>& in, int f) {
+  c.upload(e.in, in.data(), in.size());
+  setMotion(e, f);
+  VkCommandBuffer cb = c.begin();
+  e.record(cb);
+  c.submitWait(cb);
+  e.advance();
+  std::vector<uint8_t> o((size_t)e.OW * e.OH * 4);
+  c.download(e.out, o.data(), o.size());
+  return o;
+}
+
+struct Diff { double mean = 0, over = 0; };  // of 255; share of values more than 8 apart
+Diff compare(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  double s = 0, n = 0, over = 0;
+  for (size_t i = 0; i < a.size(); i++) {
+    if (i % 4 == 3) continue;
+    const int d = std::abs((int)a[i] - (int)b[i]);
+    s += d; over += d > 8; n++;
+  }
+  return {s / n, over / n};
+}
+
+std::vector<uint8_t> bilinear(const std::vector<uint8_t>& in, uint32_t W, uint32_t H, uint32_t OW, uint32_t OH) {
+  std::vector<uint8_t> o((size_t)OW * OH * 4);
+  for (uint32_t y = 0; y < OH; y++)
+    for (uint32_t x = 0; x < OW; x++) {
+      const float sx = std::clamp((x + 0.5f) * W / OW - 0.5f, 0.0f, W - 1.0f), sy = std::clamp((y + 0.5f) * H / OH - 0.5f, 0.0f, H - 1.0f);
+      const uint32_t x0 = (uint32_t)sx, y0 = (uint32_t)sy, x1 = std::min(x0 + 1, W - 1), y1 = std::min(y0 + 1, H - 1);
+      const float fx = sx - x0, fy = sy - y0;
+      for (int k = 0; k < 4; k++) {
+        auto at = [&](uint32_t xx, uint32_t yy) { return (float)in[((size_t)yy * W + xx) * 4 + k]; };
+        o[((size_t)y * OW + x) * 4 + k] = (uint8_t)((at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) +
+                                                    (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy + 0.5f);
+      }
+    }
+  return o;
+}
+
+/** Median GPU ms of one eye's frame per path, the paths taking turns (another program's load then hits both alike). */
+std::vector<double> timePaths(Ctx& c, std::vector<Shared*> paths) {
+  const uint32_t W = 1344, H = 1344, OW = 1904, OH = 1904;
+  const auto in = picture(W, H, 0, 0);
+  std::vector<std::unique_ptr<Engine>> es;
+  for (auto* s : paths) {
+    es.push_back(std::make_unique<Engine>());
+    es.back()->init(s, W, H, OW, OH);
+    c.upload(es.back()->in, in.data(), in.size());
+  }
+  VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 2;
+  VkQueryPool qp;
+  VK(vkCreateQueryPool(c.dev, &qpi, nullptr, &qp));
+  std::vector<std::vector<double>> ms(paths.size());
+  for (int f = 0; f < 50; f++)
+    for (size_t k = 0; k < es.size(); k++) {
+      setMotion(*es[k], f);
+      VkCommandBuffer cb = c.begin();
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+      es[k]->record(cb);
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+      c.submitWait(cb);
+      es[k]->advance();
+      uint64_t t[2] = {};
+      VK(vkGetQueryPoolResults(c.dev, qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      if (f >= 10) ms[k].push_back((double)(t[1] - t[0]) * c.tsPeriod * 1e-6);
+    }
+  vkDestroyQueryPool(c.dev, qp, nullptr);
+  for (auto& e : es) e->destroy();
+  std::vector<double> med;
+  for (auto& v : ms) { std::sort(v.begin(), v.end()); med.push_back(v[v.size() / 2]); }
+  return med;
+}
+
+/** Writes "ok|wrong|error \n text \n matrix ms \n compat ms" to a.result; the child's exit code tells a crash. */
+int child(const Args& a) {
+  auto finish = [&](const char* what, const std::string& text, double m = 0, double p = 0) {
+    std::ofstream f(a.result, std::ios::binary);
+    f << what << "\n" << text << "\n" << m << "\n" << p << "\n";
+    f.close();
+    return 0;
+  };
+  const bool matrix = a.child == "matrix";
+  if (matrix && fault() == "crash") { volatile int* z = nullptr; *z = 1; }
+  if (matrix && (fault() == "hang" || fault() == "die")) Sleep(INFINITE);
+  if (!matrix && fault() == "compat") { volatile int* z = nullptr; *z = 1; }
+  try {
+    uint8_t luid[8] = {};
+    if (a.luid.size() != 16) return finish("error", "bad --luid");
+    for (int i = 0; i < 8; i++) luid[i] = (uint8_t)std::stoul(a.luid.substr(i * 2, 2), nullptr, 16);
+    Ctx c;
+    c.init(luid, 0, matrix);
+    if (matrix && !c.useCoopMat) return finish("error", "the device does not offer the matrix size");
+    double mMs = 0, pMs = 0;
+    for (const auto& model : a.models) {
+      Shared half, cm;
+      half.init(&c, model, a.spv, true, 3);
+      if (matrix) {
+        // the pipelines exactly as the driver builds them (direct textures; RGBA8 and BGRA8), then the ones run here
+        for (bool bgra : {false, true}) {
+          Shared d;
+          d.init(&c, model, a.spv, true, 1, bgra, true, true, true);
+          d.destroy();
+        }
+        cm.init(&c, model, a.spv, true, 1);
+      } else {
+        for (bool bgra : {false, true}) {
+          Shared d;
+          d.init(&c, model, a.spv, true, 3, bgra, true, true, true);
+          d.destroy();
+        }
+      }
+      const uint32_t W = 478, H = 450, OW = 676, OH = 637;  // partly filled cells and groups at the right and bottom
+      Engine eh, em;
+      eh.init(&half, W, H, OW, OH);
+      if (matrix) em.init(&cm, W, H, OW, OH);
+      for (int f = 0; f < 5; f++) {
+        const auto in = picture(W, H, kPanX * f, kPanY * f);
+        const auto oh = runFrame(c, eh, in, f);
+        if (!matrix) {
+          const Diff d = compare(oh, bilinear(in, W, H, OW, OH));
+          printf("compat frame %d: against bilinear mean %.3f, over 8 %.4f\n", f, d.mean, d.over);
+          if (d.mean > 6.0) return finish("wrong", "the picture is wrong");
+        } else {
+          auto om = runFrame(c, em, in, f);
+          if (fault() == "wrong") for (auto& v : om) v = (uint8_t)(v / 2);
+          const Diff d = compare(oh, om);
+          printf("matrix frame %d: against compat mean %.4f, over 8 %.5f\n", f, d.mean, d.over);
+          if (d.mean > 0.25 || d.over > 0.002) return finish("wrong", "the picture is wrong");
+        }
+      }
+      eh.destroy();
+      if (matrix) em.destroy();
+      const auto t = matrix ? timePaths(c, {&half, &cm}) : timePaths(c, {&half});
+      if (pMs == 0) { pMs = t[0]; mMs = matrix ? t[1] : 0; }  // the first model's (the one in use)
+      half.destroy();
+      if (matrix) cm.destroy();
+    }
+    if (matrix && fault() == "slow") mMs = pMs * 2;
+    c.destroy();
+    return finish("ok", "", mMs, pMs);
+  } catch (std::exception& e) {
+    return finish("error", e.what());
+  }
+}
+
+// ---- the parent -----------------------------------------------------------------------------------------------------
+
+struct Trial { bool ok = false; std::string why; double matrixMs = 0, compatMs = 0; };
+
+Trial runChild(const Args& a, const char* what, const std::string& luid) {
+  Trial t;
+  char exe[MAX_PATH] = {}, tmpDir[MAX_PATH] = {};
+  GetModuleFileNameA(nullptr, exe, MAX_PATH);
+  GetTempPathA(MAX_PATH, tmpDir);
+  const std::string res = std::string(tmpDir) + "af_gpu_check_" + std::to_string(GetCurrentProcessId()) + "_" + what + ".txt";
+  DeleteFileA(res.c_str());
+  std::string cmd = std::string("\"") + exe + "\" --child " + what + " --luid " + luid + " --result \"" + res + "\" --spv \"" + a.spv + "\"";
+  for (auto& m : a.models) cmd += " --model \"" + m + "\"";
+  // the child ends with this process, whatever ends it
+  HANDLE job = CreateJobObjectA(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+  STARTUPINFOA si{sizeof si};
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    CloseHandle(job);
+    t.why = "the check could not be started";
+    return t;
+  }
+  AssignProcessToJobObject(job, pi.hProcess);
+  ResumeThread(pi.hThread);
+  if (std::string(what) == "matrix" && fault() == "die") { Sleep(500); TerminateProcess(GetCurrentProcess(), 9); }
+  DWORD code = 0;
+  const DWORD limit = fault() == "hang" ? 3000 : kTimeoutMs;
+  if (WaitForSingleObject(pi.hProcess, limit) != WAIT_OBJECT_0) {
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+    t.why = "no answer in time";
+  } else {
+    GetExitCodeProcess(pi.hProcess, &code);
+    std::ifstream f(res);
+    std::string st, text, m, p;
+    if (code != 0) {
+      char b[64];
+      snprintf(b, sizeof b, "the graphics driver crashed (0x%08lx)", code);
+      t.why = b;
+    } else if (!f || !std::getline(f, st)) {
+      t.why = "no result";
+    } else {
+      std::getline(f, text); std::getline(f, m); std::getline(f, p);
+      t.ok = st == "ok"; t.why = text;
+      t.matrixMs = atof(m.c_str()); t.compatMs = atof(p.c_str());
+    }
+  }
+  CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
+  DeleteFileA(res.c_str());
+  printf("trial %s: %s %s (matrix %.3f ms, compat %.3f ms)\n", what, t.ok ? "ok" : "FAILED", t.why.c_str(), t.matrixMs, t.compatMs);
+  return t;
+}
+
+std::string esc(const std::string& s) {
+  std::string o;
+  for (unsigned char ch : s) {
+    if (ch == '"' || ch == '\\') { o += '\\'; o += (char)ch; }
+    else if (ch < 0x20 || ch >= 0x7f) o += '?';
+    else o += (char)ch;
+  }
+  return o;
+}
+
+void writeResults(const std::filesystem::path& path, const std::vector<Entry>& v) {
+  std::string s = "{\"version\": " + std::to_string(kVersion) + ", \"gpus\": [";
+  for (size_t i = 0; i < v.size(); i++) {
+    const Entry& e = v[i];
+    char ms[96];
+    snprintf(ms, sizeof ms, "\"matrix_ms\": %.3f, \"compat_ms\": %.3f", e.matrixMs, e.compatMs);
+    s += std::string(i ? "," : "") + "\n  {\"name\": \"" + esc(e.name) + "\", \"key\": \"" + e.key + "\", \"shaders\": \"" + e.shaders +
+         "\", \"models\": [";
+    for (size_t k = 0; k < e.models.size(); k++) s += std::string(k ? ", " : "") + "\"" + e.models[k] + "\"";
+    s += "],\n   \"sr\": \"" + e.sr + "\", \"reason\": \"" + esc(e.reason) + "\", " + ms + ", \"fg\": " + (e.fg ? "true" : "false") +
+         ", \"fg_reason\": \"" + esc(e.fgReason) + "\"}";
+  }
+  s += "\n]}\n";
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  auto tmp = path;
+  tmp += L".tmp";
+  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) kvkFail("cannot write %s", tmp.string().c_str());
+  DWORD n = 0;
+  const bool ok = WriteFile(h, s.data(), (DWORD)s.size(), &n, nullptr) && n == s.size() && FlushFileBuffers(h);
+  CloseHandle(h);
+  if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    kvkFail("cannot write %s", path.string().c_str());
+}
+
+int check(const Args& a) {
+  const auto path = a.out.empty() ? resultPath() : std::filesystem::path(a.out);
+  const std::string shaders = shaderHash(a.spv);
+  if (shaders.empty()) kvkFail("SR shaders not found in %s", a.spv.c_str());
+  std::vector<std::string> models;
+  for (auto& m : a.models) {
+    const std::string h = modelHash(m);
+    if (h.empty()) kvkFail("cannot read %s", m.c_str());
+    if (std::find(models.begin(), models.end(), h) == models.end()) models.push_back(h);
+  }
+  if (models.empty()) kvkFail("no --model given");
+
+  VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  ai.apiVersion = VK_API_VERSION_1_3;
+  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  ici.pApplicationInfo = &ai;
+  VkInstance inst{};
+  VK(vkCreateInstance(&ici, nullptr, &inst));
+  uint32_t n = 0;
+  vkEnumeratePhysicalDevices(inst, &n, nullptr);
+  std::vector<VkPhysicalDevice> pds(n);
+  vkEnumeratePhysicalDevices(inst, &n, pds.data());
+
+  const std::vector<Entry> old = loadResults(path);
+  std::vector<Entry> now;
+  bool changed = false;
+  for (auto pd : pds) {
+    VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    pp.pNext = &idp;
+    vkGetPhysicalDeviceProperties2(pd, &pp);
+    if (pp.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || !idp.deviceLUIDValid) continue;
+    Entry e;
+    e.name = pp.properties.deviceName;
+    e.key = deviceKey(pd);
+    e.shaders = shaders;
+    e.models = models;
+    if (find(now, e.key, shaders)) continue;  // two of the same card
+    const Entry* o = a.force ? nullptr : find(old, e.key, shaders);
+    if (o && std::all_of(models.begin(), models.end(), [&](const std::string& m) {
+          return std::find(o->models.begin(), o->models.end(), m) != o->models.end(); })) {
+      now.push_back(*o);
+      printf("%s: up to date (%s)\n", e.name.c_str(), o->sr.c_str());
+      continue;
+    }
+    changed = true;
+    printf("%s: checking\n", e.name.c_str());
+
+    std::string miss = Ctx::missingFeatures(pd);
+    for (const char* x : {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME})
+      if (!Ctx::hasExtension(pd, x)) miss += (miss.empty() ? "" : ", ") + std::string(x);
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &f13;
+    if (miss.empty()) {
+      vkGetPhysicalDeviceFeatures2(pd, &f2);
+      if (!f13.shaderIntegerDotProduct) e.fgReason = "missing: 8-bit integer dot product";
+    } else {
+      e.fgReason = "missing: " + miss;
+    }
+    e.fg = e.fgReason.empty();
+
+    std::string luid;
+    for (int i = 0; i < 8; i++) { char b[4]; snprintf(b, sizeof b, "%02x", idp.deviceLUID[i]); luid += b; }
+    if (!miss.empty()) {
+      e.sr = "none";
+      e.reason = "missing: " + miss;
+    } else if (const Trial c = runChild(a, "compat", luid); !c.ok) {
+      e.sr = "none";
+      e.reason = c.why;
+    } else {
+      e.sr = "compat";
+      e.compatMs = c.compatMs;
+      if (!Ctx::coopMatUsable(inst, pd)) {
+        e.reason = "matrix instructions not offered";
+      } else {
+        e.reason = "the matrix check did not finish";
+        auto pending = now;
+        pending.push_back(e);
+        for (auto& x : old) if (!find(pending, x.key, x.shaders)) pending.push_back(x);
+        writeResults(path, pending);
+        const Trial m = runChild(a, "matrix", luid);
+        if (!m.ok) {
+          e.reason = "matrix instructions: " + m.why;
+        } else {
+          e.matrixMs = m.matrixMs;
+          e.compatMs = m.compatMs;
+          const bool faster = m.matrixMs <= m.compatMs * kSlower;
+          e.sr = faster ? "matrix" : "compat";
+          e.reason = faster ? "" : "matrix instructions are slower";
+        }
+      }
+    }
+    now.push_back(e);
+    printf("%s: sr %s%s%s, fg %s\n", e.name.c_str(), e.sr.c_str(), e.reason.empty() ? "" : " - ", e.reason.c_str(),
+           e.fg ? "ok" : e.fgReason.c_str());
+  }
+  vkDestroyInstance(inst, nullptr);
+  if (now.empty()) kvkFail("no GPU with a Vulkan driver");
+  if (changed) writeResults(path, now);
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);  // inherited by the children
+  Args a;
+  for (int i = 1; i < argc; i++) {
+    const std::string k = argv[i];
+    auto val = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
+    if (k == "--force") a.force = true;
+    else if (k == "--out") a.out = val();
+    else if (k == "--spv") a.spv = val();
+    else if (k == "--model") a.models.push_back(val());
+    else if (k == "--child") a.child = val();
+    else if (k == "--luid") a.luid = val();
+    else if (k == "--result") a.result = val();
+    else { fprintf(stderr, "unknown option %s\n", k.c_str()); return 1; }
+  }
+  if (!a.child.empty()) return child(a);
+  HANDLE mtx = CreateMutexA(nullptr, FALSE, "Local\\AmplifiedFramesGpuCheck");
+  const DWORD w = WaitForSingleObject(mtx, 0);
+  if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { printf("another check is running\n"); return 3; }
+  try {
+    return check(a);
+  } catch (std::exception& e) {
+    printf("check failed: %s\n", e.what());
+    return 1;
+  }
+}

@@ -545,6 +545,8 @@ VkSr* D3D12Stage::ensureVk() {
   std::lock_guard<std::mutex> lk(vkMtx_);
   if (!vk_) {
     auto v = std::make_unique<VkSr>();
+    const char* envPath = std::getenv("AF_SR_PATH");  // the benches: matrix | compat
+    v->setSrPath(envPath && envPath[0] ? envPath : srPath_, narrow(Dxc::moduleDir()) + "\\kern_vk_spv");
     v->init(dev_->GetAdapterLuid(), fenceHandle_, "", "", [this](const char* m) { log("%s", m); }, vkFgFenceHandle_,
             vkQueueMode_);
     vk_ = std::move(v);

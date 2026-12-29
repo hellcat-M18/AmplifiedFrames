@@ -16,7 +16,9 @@
 // sigma); filterRcas blends the 12-tap result s0 with each past frame fetched bilinearly at F_k (display px), weight
 // sigmoid(w_k) x mask x exp(-mean((c_k - s0)^2) / sigma^2), then RCAS.
 
+#ifndef HALF_PACKED
 #include "vk/khr/cooperative_matrix.h"
+#endif
 
 #ifndef F4
 #define F4 16
@@ -56,14 +58,24 @@ struct PC {
 [[vk::binding(0, 0)]] ByteAddressBuffer inRGBA;          // W x H RGBA8
 [[vk::binding(1, 0)]] RWStructuredBuffer<half4> img;     // rgb, luma
 [[vk::binding(2, 0)]] RWStructuredBuffer<half> diffB;    // per input pixel
+#ifdef HALF_PACKED
+struct Half8 { half4 a; half4 b; };
+[[vk::binding(3, 0)]] RWStructuredBuffer<Half8> xin8;
+[[vk::binding(4, 0)]] RWStructuredBuffer<Half8> xout8;
+#else
 [[vk::binding(3, 0)]] RWStructuredBuffer<half> xin;
 [[vk::binding(4, 0)]] RWStructuredBuffer<half> xout;
+#endif
 [[vk::binding(5, 0)]] RWStructuredBuffer<half4> prm;     // (fy * fw + fx) * 2 + k
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> histR;    // previous picture before RCAS, saturated, RGB10 (taa)
 [[vk::binding(7, 0)]] RWStructuredBuffer<uint> histW;    // this one
 [[vk::binding(8, 0)]] RWByteAddressBuffer outB;          // OW x OH, RGBA8 (OUT8) or RGBA16F
 [[vk::binding(9, 0)]] StructuredBuffer<float> wts;       // the weight file's floats
+#ifdef HALF_PACKED
+[[vk::binding(10, 0)]] StructuredBuffer<Half8> wtsH8;
+#else
 [[vk::binding(10, 0)]] StructuredBuffer<half> wtsH;      // the same in fp16 (cooperative matrix B)
+#endif
 [[vk::binding(11, 0)]] StructuredBuffer<float> rowMask;  // 32 rows x 16: rows 0..15 one, 16..31 zero
 [[vk::binding(12, 0)]] RWStructuredBuffer<uint> xinQ;    // Q8: int8 features, same layout as xin (bytes), 4 per uint
 [[vk::binding(13, 0)]] RWStructuredBuffer<uint> xoutQ;
@@ -576,6 +588,7 @@ void diff(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 lt : SV_
   diffB[id.y * p.W + id.x] = s / half((x1 - x0) * (y1 - y0));
 }
 
+#ifndef HALF_PACKED
 void storeAct(uint idx, inout float acc[F4]) {
   [unroll] for (uint c = 0; c < F4; c++) {
     float a = wts[p.aOff + c], x = acc[c];
@@ -1103,7 +1116,289 @@ void botQ(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     }
   }
 }
+#endif // !HALF_PACKED
 
+#ifdef HALF_PACKED
+void accum4H(half4 v, uint wBase, inout half4 acc[F4 / 4]) {
+  const uint nCg = F4 / 8u;
+  half vs[4] = { v.x, v.y, v.z, v.w };
+  [unroll] for (uint k = 0; k < 4; k++) {
+    uint w0 = wBase + k * nCg;
+    half xk = vs[k];
+    [unroll] for (uint co = 0; co < nCg; co++) {
+      Half8 w = wtsH8[w0 + co];
+      acc[co * 2u]      = mad(w.a, xk, acc[co * 2u]);
+      acc[co * 2u + 1u] = mad(w.b, xk, acc[co * 2u + 1u]);
+    }
+  }
+}
+
+half3 loadEntryRgbH(uint ix, uint iy, uint curLayer) {
+  return (IN_IMG != 0 && IN_AA == 0) ? half3(inImg.Load(int3(ix, iy, 0)).rgb)
+                                     : half3(ringR.Load(int4(ix, iy, curLayer, 0)).rgb);
+}
+
+[numthreads(16, 8, 1)]
+void entryH(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= p.qw || id.y >= p.qh) return;
+  const uint nCg = F4 / 8u;
+  const uint chStride = 16u * nCg;
+  const uint wBase0 = p.wOff / 8u;
+  half4 acc[F4 / 4];
+  [unroll] for (uint c = 0; c < nCg; c++) {
+    Half8 b = wtsH8[p.bOff / 8u + c];
+    acc[c * 2u] = b.a;
+    acc[c * 2u + 1u] = b.b;
+  }
+  if (MFSR_K > 0) {
+    float curLayer = mfsrP[0];
+    float2 invIn = float2(rcp(float(p.W)), rcp(float(p.H)));
+    float2 g00 = (float2(float(4u * id.x + 1u), float(4u * id.y + 1u)) + 0.001) * invIn;
+    float2 g10 = g00 + float2(2.0 * invIn.x, 0.0);
+    float2 g01 = g00 + float2(0.0, 2.0 * invIn.y);
+    float2 g11 = g00 + float2(2.0 * invIn.x, 2.0 * invIn.y);
+    half4 lc4[4];
+    [unroll] for (uint halfY = 0; halfY < 2; halfY++) {
+      float2 qa = (halfY == 0u) ? g00 : g01;
+      float2 qb = (halfY == 0u) ? g10 : g11;
+      half4 r0, r1, g0, g1, b0, b1;
+      if (IN_IMG != 0 && IN_AA == 0) {
+        r0 = half4(inImg.GatherRed(linSamp, qa));   r1 = half4(inImg.GatherRed(linSamp, qb));
+        g0 = half4(inImg.GatherGreen(linSamp, qa)); g1 = half4(inImg.GatherGreen(linSamp, qb));
+        b0 = half4(inImg.GatherBlue(linSamp, qa));  b1 = half4(inImg.GatherBlue(linSamp, qb));
+      } else {
+        r0 = half4(ringR.GatherRed(linSamp, float3(qa, curLayer)));   r1 = half4(ringR.GatherRed(linSamp, float3(qb, curLayer)));
+        g0 = half4(ringR.GatherGreen(linSamp, float3(qa, curLayer))); g1 = half4(ringR.GatherGreen(linSamp, float3(qb, curLayer)));
+        b0 = half4(ringR.GatherBlue(linSamp, float3(qa, curLayer)));  b1 = half4(ringR.GatherBlue(linSamp, float3(qb, curLayer)));
+      }
+      half4 rr0 = half4(r0.w, r0.z, r1.w, r1.z), gg0 = half4(g0.w, g0.z, g1.w, g1.z), bb0 = half4(b0.w, b0.z, b1.w, b1.z);
+      half4 rr1 = half4(r0.x, r0.y, r1.x, r1.y), gg1 = half4(g0.x, g0.y, g1.x, g1.y), bb1 = half4(b0.x, b0.y, b1.x, b1.y);
+      lc4[halfY * 2u]      = 0.2126h * rr0 + 0.7152h * gg0 + 0.0722h * bb0;
+      lc4[halfY * 2u + 1u] = 0.2126h * rr1 + 0.7152h * gg1 + 0.0722h * bb1;
+      uint pOff0 = (halfY * 2u) * 4u * nCg;
+      uint pOff1 = (halfY * 2u + 1u) * 4u * nCg;
+      accum4H(rr0, wBase0 + 0u * chStride + pOff0, acc);
+      accum4H(gg0, wBase0 + 1u * chStride + pOff0, acc);
+      accum4H(bb0, wBase0 + 2u * chStride + pOff0, acc);
+      accum4H(rr1, wBase0 + 0u * chStride + pOff1, acc);
+      accum4H(gg1, wBase0 + 1u * chStride + pOff1, acc);
+      accum4H(bb1, wBase0 + 2u * chStride + pOff1, acc);
+    }
+    float fx0 = float(min(4u * id.x + 0u, p.W - 1u));
+    float fx1 = float(min(4u * id.x + 1u, p.W - 1u));
+    float fx2 = float(min(4u * id.x + 2u, p.W - 1u));
+    float fx3 = float(min(4u * id.x + 3u, p.W - 1u));
+    [loop] for (uint k = 0; k < MFSR_K; k++) {
+      uint eo = 1u + 2u * MFSR_K + 9u * k;
+      float e0 = mfsrP[eo], e1 = mfsrP[eo + 1u], e2 = mfsrP[eo + 2u];
+      float e3 = mfsrP[eo + 3u], e4 = mfsrP[eo + 4u], e5 = mfsrP[eo + 5u];
+      float e6 = mfsrP[eo + 6u], e7 = mfsrP[eo + 7u], e8 = mfsrP[eo + 8u];
+      float layer = mfsrP[1u + k];
+      uint wK = wBase0 + (3u + k) * chStride;
+      [unroll] for (uint halfY = 0; halfY < 2; halfY++) {
+        half4 dv[2];
+        [unroll] for (uint d = 0; d < 2; d++) {
+          uint dy = halfY * 2u + d;
+          float fy = float(min(4u * id.y + dy, p.H - 1u));
+          float r0 = e1 * fy + e2, r1 = e4 * fy + e5, r2 = e7 * fy + e8;
+          float fxs[4] = { fx0, fx1, fx2, fx3 };
+          float lks[4], inbs[4];
+          [unroll] for (uint dx = 0; dx < 4; dx++) {
+            float fx = fxs[dx];
+            float hx = e0 * fx + r0, hy = e3 * fx + r1, hz = e6 * fx + r2;
+            float iz = (abs(hz) < 1e-6) ? 1.0 : rcp(hz);
+            float2 sp = float2(hx, hy) * iz;
+            inbs[dx] = (sp.x >= 0.0 && sp.y >= 0.0 && sp.x <= 1.0 && sp.y <= 1.0) ? 1.0 : 0.0;
+            lks[dx] = lumR.SampleLevel(linSamp, float3(sp, layer), 0);
+          }
+          half4 lc = lc4[dy];
+          dv[d] = half4(half((lks[0] - float(lc.x)) * inbs[0]),
+                        half((lks[1] - float(lc.y)) * inbs[1]),
+                        half((lks[2] - float(lc.z)) * inbs[2]),
+                        half((lks[3] - float(lc.w)) * inbs[3]));
+        }
+        accum4H(dv[0], wK + (halfY * 2u) * 4u * nCg, acc);
+        accum4H(dv[1], wK + (halfY * 2u + 1u) * 4u * nCg, acc);
+      }
+    }
+  } else {
+    uint ix0 = min(4u * id.x + 0u, p.W - 1u);
+    uint ix1 = min(4u * id.x + 1u, p.W - 1u);
+    uint ix2 = min(4u * id.x + 2u, p.W - 1u);
+    uint ix3 = min(4u * id.x + 3u, p.W - 1u);
+    bool hd = TAA != 0 && p.histOn != 0;
+    [unroll] for (uint dy = 0; dy < 4; dy++) {
+      uint iy = min(4u * id.y + dy, p.H - 1u);
+      uint row = iy * p.W;
+      half3 c0 = (NO_LOAD != 0) ? half3(inImg.Load(int3(ix0, iy, 0)).rgb) : img[row + ix0].rgb;
+      half3 c1 = (NO_LOAD != 0) ? half3(inImg.Load(int3(ix1, iy, 0)).rgb) : img[row + ix1].rgb;
+      half3 c2 = (NO_LOAD != 0) ? half3(inImg.Load(int3(ix2, iy, 0)).rgb) : img[row + ix2].rgb;
+      half3 c3 = (NO_LOAD != 0) ? half3(inImg.Load(int3(ix3, iy, 0)).rgb) : img[row + ix3].rgb;
+      uint pOff = dy * 4u * nCg;
+      accum4H(half4(c0.x, c1.x, c2.x, c3.x), wBase0 + 0u * chStride + pOff, acc);
+      accum4H(half4(c0.y, c1.y, c2.y, c3.y), wBase0 + 1u * chStride + pOff, acc);
+      accum4H(half4(c0.z, c1.z, c2.z, c3.z), wBase0 + 2u * chStride + pOff, acc);
+      if (hd) {
+        half4 dv = half4(diffB[row + ix0], diffB[row + ix1], diffB[row + ix2], diffB[row + ix3]);
+        accum4H(dv, wBase0 + 3u * chStride + pOff, acc);
+      }
+    }
+  }
+  uint ob = ((id.y + 1u) * p.pw + id.x + 1u) * nCg;
+  [unroll] for (uint c = 0; c < nCg; c++) {
+    Half8 a = wtsH8[p.aOff / 8u + c];
+    half4 x0 = acc[c * 2u], x1 = acc[c * 2u + 1u];
+    Half8 o;
+    o.a = max(x0, 0.0h) + a.a * min(x0, 0.0h);
+    o.b = max(x1, 0.0h) + a.b * min(x1, 0.0h);
+    xout8[ob + c] = o;
+  }
+}
+
+void accumTapH(Half8 x0, Half8 x1, uint wb, inout half4 acc[F4 / 4]) {
+  const uint nCg = F4 / 8u;
+  half s0[8] = { x0.a.x, x0.a.y, x0.a.z, x0.a.w, x0.b.x, x0.b.y, x0.b.z, x0.b.w };
+  [unroll] for (uint k = 0; k < 8; k++) {
+    uint w0 = wb + k * nCg;
+    half xk = s0[k];
+    [unroll] for (uint co = 0; co < nCg; co++) {
+      Half8 w = wtsH8[w0 + co];
+      acc[co * 2u]      = mad(w.a, xk, acc[co * 2u]);
+      acc[co * 2u + 1u] = mad(w.b, xk, acc[co * 2u + 1u]);
+    }
+  }
+  half s1[8] = { x1.a.x, x1.a.y, x1.a.z, x1.a.w, x1.b.x, x1.b.y, x1.b.z, x1.b.w };
+  [unroll] for (uint k = 0; k < 8; k++) {
+    uint w0 = wb + (8u + k) * nCg;
+    half xk = s1[k];
+    [unroll] for (uint co = 0; co < nCg; co++) {
+      Half8 w = wtsH8[w0 + co];
+      acc[co * 2u]      = mad(w.a, xk, acc[co * 2u]);
+      acc[co * 2u + 1u] = mad(w.b, xk, acc[co * 2u + 1u]);
+    }
+  }
+}
+
+[numthreads(16, 8, 1)]
+void botH(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= p.qw || id.y >= p.qh) return;
+  const uint nCg = F4 / 8u;
+  half4 acc[F4 / 4];
+  [unroll] for (uint c = 0; c < nCg; c++) {
+    Half8 b = wtsH8[p.bOff / 8u + c];
+    acc[c * 2u] = b.a;
+    acc[c * 2u + 1u] = b.b;
+  }
+#if F4 == 16
+  uint ib0 = (id.y * p.pw + id.x) * 2u;
+  Half8 c0 = xin8[ib0], c1 = xin8[ib0 + 1u];
+  [loop] for (uint t = 0; t < 8; t++) {
+    uint nt = t + 1u;
+    uint nib = ((id.y + nt / 3u) * p.pw + id.x + nt % 3u) * 2u;
+    Half8 n0 = xin8[nib], n1 = xin8[nib + 1u];
+    accumTapH(c0, c1, (p.wOff + t * 256u) / 8u, acc);
+    c0 = n0; c1 = n1;
+  }
+  accumTapH(c0, c1, (p.wOff + 8u * 256u) / 8u, acc);
+#else
+  [loop] for (uint t = 0; t < 9; t++) {
+    uint ib = ((id.y + t / 3u) * p.pw + id.x + t % 3u) * nCg;
+    uint wb = (p.wOff + t * F4 * F4) / 8u;
+    [unroll] for (uint cg = 0; cg < nCg; cg++) {
+      Half8 x8 = xin8[ib + cg];
+      half xs[8] = { x8.a.x, x8.a.y, x8.a.z, x8.a.w, x8.b.x, x8.b.y, x8.b.z, x8.b.w };
+      [unroll] for (uint k = 0; k < 8; k++) {
+        uint w0 = wb + (cg * 8u + k) * nCg;
+        half xk = xs[k];
+        [unroll] for (uint co = 0; co < nCg; co++) {
+          Half8 w = wtsH8[w0 + co];
+          acc[co * 2u]      = mad(w.a, xk, acc[co * 2u]);
+          acc[co * 2u + 1u] = mad(w.b, xk, acc[co * 2u + 1u]);
+        }
+      }
+    }
+  }
+#endif
+  uint ob = ((id.y + 1u) * p.pw + id.x + 1u) * nCg;
+  [unroll] for (uint c = 0; c < nCg; c++) {
+    Half8 a = wtsH8[p.aOff / 8u + c];
+    half4 x0 = acc[c * 2u], x1 = acc[c * 2u + 1u];
+    Half8 o;
+    o.a = max(x0, 0.0h) + a.a * min(x0, 0.0h);
+    o.b = max(x1, 0.0h) + a.b * min(x1, 0.0h);
+    xout8[ob + c] = o;
+  }
+}
+
+[numthreads(16, 8, 1)]
+void headH(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= p.qw || id.y >= p.qh) return;
+  const uint nCg = F4 / 8u;
+  uint ib = ((id.y + 1u) * p.pw + id.x + 1u) * nCg;
+  Half8 xv[F4 / 8];
+  [unroll] for (uint cg = 0; cg < nCg; cg++) xv[cg] = xin8[ib + cg];
+  uint wBase = p.pad0 / 8u;
+  uint bBase = p.bOff / 8u;
+  if (MFSR_K > 0) {
+    Half8 b0 = wtsH8[bBase];
+    Half8 b1 = wtsH8[bBase + 1u];
+    half4 a0 = b0.a, a1 = b0.b, a2 = b1.a;
+    [unroll] for (uint cg = 0; cg < nCg; cg++) {
+      Half8 x8 = xv[cg];
+      half xs[8] = { x8.a.x, x8.a.y, x8.a.z, x8.a.w, x8.b.x, x8.b.y, x8.b.z, x8.b.w };
+      [unroll] for (uint k = 0; k < 8; k++) {
+        uint w0 = wBase + (cg * 8u + k) * 2u;
+        Half8 wh0 = wtsH8[w0];
+        Half8 wh1 = wtsH8[w0 + 1u];
+        half xk = xs[k];
+        a0 = mad(wh0.a, xk, a0);
+        a1 = mad(wh0.b, xk, a1);
+        a2 = mad(wh1.a, xk, a2);
+      }
+    }
+    prmW[uint3(id.x, id.y, 0u)] = float4(a0);
+    prmW[uint3(id.x, id.y, 1u)] = float4(a1);
+    prmW[uint3(id.x, id.y, 2u)] = float4(a2);
+    return;
+  }
+  uint ss = SUB * SUB;
+  uint nBlk = (ss + 1u) >> 1u;
+  for (uint b = 0; b < nBlk; b++) {
+    Half8 b0 = wtsH8[bBase + b * 2u];
+    Half8 b1 = wtsH8[bBase + b * 2u + 1u];
+    half4 a0 = b0.a, a1 = b0.b, a2 = b1.a, a3 = b1.b;
+    uint wb = wBase + b * F4 * 2u;
+    [unroll] for (uint cg = 0; cg < nCg; cg++) {
+      Half8 x8 = xv[cg];
+      half xs[8] = { x8.a.x, x8.a.y, x8.a.z, x8.a.w, x8.b.x, x8.b.y, x8.b.z, x8.b.w };
+      [unroll] for (uint k = 0; k < 8; k++) {
+        uint w0 = wb + (cg * 8u + k) * 2u;
+        Half8 wh0 = wtsH8[w0];
+        Half8 wh1 = wtsH8[w0 + 1u];
+        half xk = xs[k];
+        a0 = mad(wh0.a, xk, a0);
+        a1 = mad(wh0.b, xk, a1);
+        a2 = mad(wh1.a, xk, a2);
+        a3 = mad(wh1.b, xk, a3);
+      }
+    }
+    uint s0 = b * 2u;
+    if (s0 < ss) {
+      uint fy = id.y * SUB + s0 / SUB, fx = id.x * SUB + s0 % SUB;
+      prmW[uint3(fx, fy, 0u)] = float4(a0);
+      prmW[uint3(fx, fy, 1u)] = float4(a1);
+    }
+    uint s1 = s0 + 1u;
+    if (s1 < ss) {
+      uint fy = id.y * SUB + s1 / SUB, fx = id.x * SUB + s1 % SUB;
+      prmW[uint3(fx, fy, 0u)] = float4(a2);
+      prmW[uint3(fx, fy, 1u)] = float4(a3);
+    }
+  }
+}
+#endif
+
+#ifndef HALF_PACKED
 // per cell: 1x1 -> S x S sets of 8 parameters (set s = sy S + sx, channel 8 s + c), into the parameter grid
 [numthreads(8, 8, 1)]
 void head(uint3 id : SV_DispatchThreadID) {
@@ -1122,6 +1417,7 @@ void head(uint3 id : SV_DispatchThreadID) {
     prmW[uint3(fx, fy, 1u)] = float4(a[4], a[5], a[6], a[7]);
   }
 }
+#endif // !HALF_PACKED
 
 #ifndef FA
 #define FA 32

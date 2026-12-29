@@ -30,6 +30,9 @@ class VkSr {
    *  non-empty, also loads the SR model immediately. queueMode: 0 = async compute, 1 = graphics+compute, -1 = env. */
   void init(const LUID& luid, HANDLE fenceNt, const std::string& modelDir, const std::string& spvDir, LogFn log,
             HANDLE fgFenceNt = nullptr, int queueMode = -1);
+  /** Before init(): "auto" = the stored check (af_gpu_check.h), "matrix" / "compat" = that path. srSpvDir: the shaders
+   *  the check has to match. Fixed for the device's life (the extension is a device creation choice). */
+  void setSrPath(const std::string& path, const std::string& srSpvDir);
   bool hasIntDot() const;
 
   // SR lifecycle (can be loaded/unloaded independently of FG on the same device)

@@ -102,6 +102,8 @@ class D3D12Stage {
    *  capture's own. */
   void startFg(const std::string& capDir, float staticRule, const std::string& backend = "");
   void setVkQueue(const std::string& q) { vkQueueMode_ = (q == "gfx") ? 1 : (q == "async") ? 0 : -1; }
+  /** SR path (af_vk_sr.h setSrPath); used when the Vulkan device is created. */
+  void setSrPath(const std::string& p) { srPath_ = p; }
   bool fgStarted() const { return fgState_ != 0; }
   /** 2026-12-16: an engine is loading on its worker thread (unloadEngines would wait for it). */
   bool enginesLoading() const { return fgState_ == 1 || srState_ == 1; }
@@ -122,6 +124,8 @@ class D3D12Stage {
   bool srStarted() const { return srState_ != 0; }
   bool srReady() const { return srState_ == 2; }
   bool srFailed() const { return srState_ == 3; }
+  /** Loading this model failed (Present thread, as startSr). Another model name is tried again. */
+  bool srFailedFor(const std::string& srDir) const { return srState_ == 3 && srSpec_ == srDir; }
   /** Sets per-eye recurrent SR motion homography (row-major 3x3: output px t -> t-1, corner origin) and current frame
    *  jitter in input eye px for next SR pass. */
   void setSrMotion(const float m[2][9], bool reset, float jx = 0.0f, float jy = 0.0f, float rcas = 0.0f);
@@ -208,6 +212,7 @@ class D3D12Stage {
   bool fgIsVk_ = false;
   bool fgForceD3d12_ = false;
   std::string fgBackend_;
+  std::string srPath_ = "auto";
   int vkQueueMode_ = 0;  // 0 async compute (default), 1 graphics+compute, -1 env
   std::string fgCap_;            // capDir of the engine loaded (or loading)
   std::string fgPendCap_;        // a different capDir asked for, and for how many calls in a row
