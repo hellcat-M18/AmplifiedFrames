@@ -26,6 +26,24 @@ Steam Link、ALVR、有線接続の HMD には対応していません。
 
 新しい版を別のフォルダに展開したときも、新しいほうの `AmplifiedFrames.exe` を起動すれば登録先が切り替わります。
 
+### 既定の設定
+
+初めて起動したときは次の設定になります。以前の設定が残っている場合は、それを引き継ぎます。
+
+| 項目 | 既定値 |
+|---|---|
+| Frame Generation | 有効（2x） |
+| Upscaling | 有効、Render Scale 100% |
+| RCAS Sharpness | 15%（0.15） |
+
+Render Scale が 100% のとき、Upscaling は主にアンチエイリアスとして働きます。GPU の負荷を下げたいときは Render Scale を下げてください。
+
+GUI の起動中は、SteamVR 全体の解像度倍率を Render Scale の値に置き換え、GUI の終了時に元へ戻します。SteamVR が異常終了した場合などは戻らないことがあるので、そのときは SteamVR の設定で解像度を確認してください。
+
+### VRChat の推奨設定
+
+描画設定は**普段使っているもののままで、MSAA だけ無効**にしてください（Graphics 設定の Multisample Antialiasing を Disabled）。アンチエイリアスは Upscaling（VASS）が受け持つので、MSAA に使っていた GPU の負荷を減らせます。Upscaling を切って使うときは、MSAA を元に戻してください。
+
 ### 元に戻す
 
 GUI の Options タブで **Disable** を押し、SteamVR を再起動します。一度無効にすると、**Enable Driver** を押すまで自動では有効になりません。フォルダを削除するときも、先に Disable を押してください。登録先は `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` で、初回の変更前の内容が同じ場所の `openvrpaths.vrpath.af_backup` に残ります。GUI が開けないときは、この JSON の `external_drivers` から `driver_amplified_frames` の行を消してください。

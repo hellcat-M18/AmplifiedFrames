@@ -78,7 +78,8 @@ def installed_models(labels: dict[str, str], subdir: str, probe: str) -> list[st
 
 
 SR_SCALE_PRESETS = ["100%", "75%", "50%", "25%"]
-DEFAULT_SR_INPUT_SCALE = 0.75
+DEFAULT_SR_INPUT_SCALE = 1.0
+DEFAULT_SR_RCAS = 0.15
 
 # Keys of past driver experiments (removed 2026-12-26 / 28): dropped from config.json on load.
 OBSOLETE_CONFIG_KEYS = (
@@ -459,12 +460,12 @@ def load_config() -> dict:
         "fg_backend": "auto",
         "fg_policy": "aggressive",
         "fg_off_dashboard": False,
-        "sr_enabled": False,
+        "sr_enabled": True,
         "sr_model": DEFAULT_SR_MODEL,
         "sr_input_scale": DEFAULT_SR_INPUT_SCALE,
-        "sr_rcas": 0.0,
+        "sr_rcas": DEFAULT_SR_RCAS,
         "sr_jitter_enabled": True,
-        "jitter_px": 0.0,
+        "jitter_px": 1.0,  # what the GUI writes for SR + jitter on
         "ui_accent": DEFAULT_ACCENT_HEX,
         "autolaunch_steamvr": True,
         "exit_with_steamvr": True,
@@ -1313,7 +1314,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.lbl_fg_ms = self._metric(body, 1, "Inference Overhead", "--- ms")
 
         # ---- Upscaling ----
-        self.var_sr_enabled = ctk.BooleanVar(value=False)
+        self.var_sr_enabled = ctk.BooleanVar(value=True)
         controls, body = self._feature_card(page, 2, "Upscaling", self.var_sr_enabled)
         self._label(controls, "Render Scale", size=12).pack(side="left", padx=(0, 5))
         self.var_sr_scale_label = ctk.StringVar(value=scale_label(DEFAULT_SR_INPUT_SCALE))
@@ -1337,7 +1338,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         rcas_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         rcas_row.grid_columnconfigure(1, weight=1)
         self._label(rcas_row, "RCAS Sharpness", size=12).grid(row=0, column=0, sticky="w", padx=(0, 12))
-        self.var_sr_rcas = ctk.DoubleVar(value=0.0)
+        self.var_sr_rcas = ctk.DoubleVar(value=DEFAULT_SR_RCAS * 100.0)
         self.sld_sr_rcas = ctk.CTkSlider(
             rcas_row, from_=0.0, to=100.0, number_of_steps=20, variable=self.var_sr_rcas,
             fg_color=PALETTE["bg_input"], progress_color=PALETTE["accent"],
@@ -1509,12 +1510,12 @@ class AmplifiedFramesWindow(ctk.CTk):
     def _sync_ui_from_config(self):
         c = self.cfg
         self.var_fg_enabled.set(c.get("mode", "passthrough") == "fg")
-        self.var_sr_enabled.set(bool(c.get("sr_enabled", False)))
+        self.var_sr_enabled.set(bool(c.get("sr_enabled", True)))
         self.var_fg_model.set(FG_MODEL_FROM_ID.get(str(c.get("fg_model")), FG_MODEL_FROM_ID[DEFAULT_FG_MODEL]))
         self.var_sr_model.set(SR_MODEL_FROM_ID.get(str(c.get("sr_model")), SR_MODEL_FROM_ID[DEFAULT_SR_MODEL]))
         scale = max(0.25, min(1.0, float(c.get("sr_input_scale", DEFAULT_SR_INPUT_SCALE))))
         self.var_sr_scale_label.set(scale_label(scale))
-        rcas_pct = round(max(0.0, min(1.0, float(c.get("sr_rcas", 0.0)))) * 100.0 / 5.0) * 5.0
+        rcas_pct = round(max(0.0, min(1.0, float(c.get("sr_rcas", DEFAULT_SR_RCAS)))) * 100.0 / 5.0) * 5.0
         self.var_sr_rcas.set(rcas_pct)
         self.lbl_sr_rcas_val.configure(text=f"{int(rcas_pct)}%")
         self.var_fg_policy.set(str(c.get("fg_policy", "aggressive")))
@@ -1654,6 +1655,8 @@ class AmplifiedFramesWindow(ctk.CTk):
 
     def auto_enable_driver(self):
         """At a normal start of the app (main()), not in the console checks."""
+        if not CONFIG_PATH.exists():
+            save_config(self.cfg)  # first start: the driver reads the defaults too (without a file it only passes through)
         result, msg = auto_register_driver(self.cfg)
         if msg:
             self._append_log(f"[App] {msg}")
