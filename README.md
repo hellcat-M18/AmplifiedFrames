@@ -12,7 +12,7 @@ SteamVR のゲーム映像に、NN による**フレーム生成（2x）**と**�
 |---|---|
 | OS | Windows 11（64-bit） |
 | 接続 | Virtual Desktop Streamer（標準の場所にインストールされたもの）と SteamVR |
-| GPU | Vulkan 1.3 と、シェーダの 16-bit float に対応したもの。フレーム生成には 8-bit 整数の内積命令も必要。`VK_KHR_cooperative_matrix` は、使えれば超解像が速くなりますが必須ではありません（[GPU の自動チェック](#gpu-の自動チェック)） |
+| GPU | Vulkan 1.3 と、シェーダの 16-bit float に対応したもの。フレーム生成には 8-bit 整数の内積命令も必要。`VK_KHR_cooperative_matrix` は、使えれば超解像が速くなりますが必須ではありません。世代ごとの目安は[対応 GPU の目安](#対応-gpu-の目安)を見てください |
 | 動作確認済み | **Radeon RX 7800 XT のみ**（matrix・compatibility とも）。ほかの GPU（NVIDIA・Intel、行列命令のない世代を含む）は未確認 |
 | ランタイム | Microsoft Visual C++ 2015-2022 再頒布可能パッケージ（x64） |
 
@@ -52,6 +52,20 @@ GUI は起動時に、超解像の 2 つの計算方法をその GPU で実際�
 チェックは初回と、グラフィックドライバや本ソフトの更新などで条件が変わったときだけ行い、数秒で終わります。SteamVR の起動中にチェックした場合、結果が使われるのは次に SteamVR を起動したときからです。
 
 結果は Options タブの GPU Compatibility に出ます。Check Again で再チェックでき、映像がおかしいときは SR Compute Path で方法を固定できます（SteamVR の再起動で反映）。GPU が対応していない機能は、理由を GUI に表示します。
+
+### 対応 GPU の目安
+
+デスクトップ向け GPU の世代ごとの見込みです。**動作を確認したのは RX 7800 XT だけ**で、ほかは各 GPU の対応機能（[Vulkan Hardware Database](https://vulkan.gpuinfo.org/) の Windows での報告など）からの推定です。実際にどちらを使うかは、上の自動チェックで決まります。
+
+| 見込み | NVIDIA | AMD | Intel |
+|---|---|---|---|
+| **matrix** で動く | GeForce RTX 20 / 30 / 40 / 50 | Radeon RX 7000 / 9000 | — |
+| **compatibility** で動く | GeForce GTX 16 | Radeon RX 5000 / 6000、RX Vega、Radeon VII | Arc A / B シリーズ |
+| 動かない（シェーダの 16-bit float に非対応） | GeForce GTX 10 以前 | Radeon RX 400 / 500 | — |
+
+- Radeon RX 6000 以前と Intel Arc は、ドライバが行列命令に対応と報告することがありますが、専用の回路がない、または計算の形が合わないため、compatibility になる見込みです。
+- グラフィックドライバは新しいものを使ってください。古い版では、対応世代でも必要な機能が足りないことがあります。
+- 動くことと、VR で十分な速さが出ることは別です。性能の低い GPU では、処理が間に合わないことがあります。
 
 ### VRChat の推奨設定
 
