@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <string>
@@ -46,7 +47,9 @@ class D3D11Bridge {
    *  again on the next dashboard it would hitch). Only the latest such slot is kept; LRU, releaseIdle and
    *  dropSlotsForPid still drop it. */
   void markCurrentSlotCompositor() {
-    if (!curSlot_ || curSlot_->compositor) return;
+    if (!curSlot_) return;
+    curSlot_->tookCompositor = true;
+    if (curSlot_->compositor) return;
     for (auto& s : slots_) s->compositor = false;
     curSlot_->compositor = true;
   }
@@ -186,6 +189,15 @@ class D3D11Bridge {
   uint64_t d3d12Fallbacks() const { return d3d12Fallbacks_; }
   bool isReady() const { return ready_; }
   bool hasPrevFrame() const;
+  /** The left eye as ingested last (af_pose_trace.h), and the device it lives on. */
+  ID3D11ShaderResourceView* currentRingView() const { return curSlot_ ? curSlot_->ringSrv[0][curSlot_->parity].Get() : nullptr; }
+  /** pose_trace: called with the left output texture and its swap index right after the copy into it (inside its keyed
+   *  mutex, if any), then with null after both eyes' copies, before the Flush. Empty = off. */
+  void setOutputTap(std::function<void(ID3D11Texture2D* left, uint32_t index)> f) { outputTap_ = std::move(f); }
+  /** Index in the own sync ring that the last successful prepareOwnSync returned. */
+  uint32_t lastOwnSyncIndex() const { return (uint32_t)((ownSyncNext_ + kOwnSyncCount - 1) % kOwnSyncCount); }
+  ID3D11Device* device() const { return dev_.Get(); }
+  ID3D11DeviceContext* context() const { return ctx_.Get(); }
   uint32_t width() const;
   uint32_t height() const;
   uint64_t syncKmFailures() const { return syncKmFailures_; }
@@ -202,6 +214,7 @@ class D3D11Bridge {
     uint32_t appPid = 0;  // the app whose layer 0 used this slot last (0 = not given)
     uint64_t id = 0;
     bool compositor = false;  // the latest slot that took vrcompositor's frames (kept when stale)
+    bool tookCompositor = false;  // took them at any time (never superseded, dropSuperseded)
     ComPtr<ID3D11Texture2D> hamTex[2];  // hidden area mask, quarter resolution (buildHamMask)
     ComPtr<ID3D11ShaderResourceView> hamSrv[2];
     uint64_t hamBuilt = 0;  // hamSeq_ it was built for
@@ -246,6 +259,8 @@ class D3D11Bridge {
   std::vector<std::unique_ptr<SizeSlot>>::iterator dropSlot(vr::IVRDriverDirectModeComponent* real,
                                                            std::vector<std::unique_ptr<SizeSlot>>::iterator it,
                                                            const char* why);
+  void dropSuperseded(vr::IVRDriverDirectModeComponent* real, uint32_t appPid, uint64_t minUnused);
+  void dropRetiredOuts(vr::IVRDriverDirectModeComponent* real, uint64_t minAge);
   void dropStaleSlots(vr::IVRDriverDirectModeComponent* real);  // before a slot is erased: lets the D3D12 queue finish with its textures
   bool createBlendResources();
   bool createWarpResources(ID3D11Device* dev, ComPtr<ID3D11ComputeShader>& cs, ComPtr<ID3D11Buffer>& cb,
@@ -273,6 +288,17 @@ class D3D11Bridge {
   uint32_t cropX_[2] = {}, cropY_[2] = {};
   uint64_t useSeq_ = 0, slotIdSeq_ = 0;
   static constexpr uint64_t kStaleUses = 1800;  // ~20 s at 90 Hz (ensureOutputSize calls)
+  // 2026-12-30: a slot whose app went on to another size goes before the new one is made; when the app changed its size
+  // less than kSizeSettleUses calls ago (sizes that alternate), only once it has not been used for that long
+  static constexpr uint64_t kSizeSettleUses = 90;
+  uint64_t lastNewSlotSeq_ = 0;
+  // output sets of dropped slots: VD can still be reading the one it was handed last, so they go kOutKeepUses later
+  struct RetiredOut {
+    vr::SharedTextureHandle_t h[3];
+    uint64_t seq;
+  };
+  std::vector<RetiredOut> retiredOuts_;
+  static constexpr uint64_t kOutKeepUses = 30;
   uint64_t syncKmFailures_ = 0, syncTimeouts_ = 0;
   static constexpr UINT kSyncWaitMs = 5;
   bool ingestNoWait_ = false;
@@ -309,6 +335,7 @@ class D3D11Bridge {
   bool lastWasFg_ = false;
   bool lastWasSr_ = false;
   bool snapshotPending_ = false;
+  std::function<void(ID3D11Texture2D*, uint32_t)> outputTap_;
 
   std::unordered_map<vr::SharedTextureHandle_t, OpenedTex> cache_;
 

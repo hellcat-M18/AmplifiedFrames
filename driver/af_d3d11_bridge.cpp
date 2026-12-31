@@ -195,6 +195,8 @@ void D3D11Bridge::shutdown() {
   ownSyncNext_ = 0;
   ownSyncFailures_ = 0;
   slots_.clear();
+  retiredOuts_.clear();
+  lastNewSlotSeq_ = 0;
   curSlot_ = nullptr;
   csBlend_.Reset();
   csUpscale2x_.Reset();
@@ -419,6 +421,10 @@ void D3D11Bridge::waitGpu() {
 }
 
 void D3D11Bridge::releaseLocalSwapReferences() {
+  for (auto& r : retiredOuts_)
+    for (auto h : r.h)
+      if (h) cache_.erase(h);
+  retiredOuts_.clear();
   for (auto& s : slots_) {
     if (!s->hasOutSwap) continue;
     for (int e = 0; e < 2; e++) {
@@ -444,18 +450,52 @@ uint32_t D3D11Bridge::height() const { return curSlot_ ? curSlot_->h : 0; }
 std::vector<std::unique_ptr<D3D11Bridge::SizeSlot>>::iterator D3D11Bridge::dropSlot(
     vr::IVRDriverDirectModeComponent* real, std::vector<std::unique_ptr<SizeSlot>>::iterator it, const char* why) {
   SizeSlot* o = it->get();
-  if (o->hasOutSwap && real)
-    for (int e = 0; e < 2; e++)
-      if (o->outSwap[e].rSharedTextureHandles[0]) real->DestroySwapTextureSet(o->outSwap[e].rSharedTextureHandles[0]);
-  for (int e = 0; e < 2; e++)
-    for (int i = 0; i < 3; i++)
-      if (o->outSwap[e].rSharedTextureHandles[i]) cache_.erase(o->outSwap[e].rSharedTextureHandles[i]);
+  // 2026-12-30: a slot dropped right after its last frame leaves its output sets for a while (dropRetiredOuts)
+  if (o->hasOutSwap)
+    for (int e = 0; e < 2; e++) {
+      const auto& h = o->outSwap[e].rSharedTextureHandles;
+      if (h[0]) retiredOuts_.push_back({{h[0], h[1], h[2]}, o->lastUsedSeq});
+    }
   if (curSlot_ == o) curSlot_ = nullptr;
   IpcHub::instance().log("D3D11Bridge: dropped slot#%llu %ux%u -> %ux%u app pid=%u (%s, unused for %llu frames)",
                          (unsigned long long)o->id, o->w, o->h, o->outW, o->outH, o->appPid, why,
                          (unsigned long long)(useSeq_ - o->lastUsedSeq));
   releaseSlot(o);
-  return slots_.erase(it);
+  auto nextIt = slots_.erase(it);
+  dropRetiredOuts(real, kOutKeepUses);
+  if (ctx_) ctx_->Flush();  // D3D11 frees released textures at the next flush: before a new slot takes the memory
+  return nextIt;
+}
+
+// Destroys the output sets of dropped slots whose last frame is at least minAge calls old.
+void D3D11Bridge::dropRetiredOuts(vr::IVRDriverDirectModeComponent* real, uint64_t minAge) {
+  for (auto it = retiredOuts_.begin(); it != retiredOuts_.end();) {
+    if (useSeq_ - it->seq < minAge) {
+      ++it;
+      continue;
+    }
+    if (real) real->DestroySwapTextureSet(it->h[0]);
+    for (auto h : it->h)
+      if (h) cache_.erase(h);
+    it = retiredOuts_.erase(it);
+  }
+}
+
+// 2026-12-30 (user report: with SR on, the FPS fell a lot after a Render Scale change and came back tens of seconds
+// later): the slot of the app's old size stayed for kStaleUses calls beside the new one (0.6-1 GB each with SR, up to 3 of
+// them). With the VRAM nearly full, making the new slot stopped every frame for seconds (Windows moves memory out), and
+// the game had that much less until the old ones went. The app does not come back to an old size by itself, so its slot
+// goes as soon as the app uses another one. Slots of vrcompositor's frames stay as they were (dropStaleSlots).
+void D3D11Bridge::dropSuperseded(vr::IVRDriverDirectModeComponent* real, uint32_t appPid, uint64_t minUnused) {
+  if (!appPid) return;
+  for (auto it = slots_.begin(); it != slots_.end();) {
+    SizeSlot* o = it->get();
+    if (o->appPid == appPid && !o->compositor && !o->tookCompositor && o->lastUsedSeq != useSeq_ &&
+        useSeq_ - o->lastUsedSeq > minUnused)
+      it = dropSlot(real, it, "the app went to another size");
+    else
+      ++it;
+  }
 }
 
 void D3D11Bridge::dropStaleSlots(vr::IVRDriverDirectModeComponent* real) {
@@ -474,12 +514,14 @@ void D3D11Bridge::dropSlotsForPid(vr::IVRDriverDirectModeComponent* real, uint32
     else
       ++it;
   }
+  dropRetiredOuts(real, 0);
 }
 
 bool D3D11Bridge::releaseIdle(vr::IVRDriverDirectModeComponent* real) {
   if (stage12State_ == 2 && stage12_.enginesLoading()) return false;  // joining a load would stall Present: later
   const bool any = !slots_.empty() || (stage12State_ == 2 && stage12_.enginesLoaded());
   for (auto it = slots_.begin(); it != slots_.end();) it = dropSlot(real, it, "bridge idle");
+  dropRetiredOuts(real, 0);
   if (stage12State_ == 2) stage12_.unloadEngines();
   if (any) IpcHub::instance().log("D3D11Bridge: released all slots and engines (bridge unused)");
   return true;
@@ -510,7 +552,9 @@ bool D3D11Bridge::ensureOutputSize(vr::IVRDriverDirectModeComponent* real, uint3
       s->lastUsedSeq = useSeq_;
       s->appPid = appPid;  // the app that used it last (not part of the key: the compositor's frames share it)
       curSlot_ = s.get();
+      dropSuperseded(real, appPid, kSizeSettleUses);
       dropStaleSlots(real);
+      dropRetiredOuts(real, kOutKeepUses);
       return true;
     }
   }
@@ -520,6 +564,9 @@ bool D3D11Bridge::ensureOutputSize(vr::IVRDriverDirectModeComponent* real, uint3
   // slots filled the VRAM (FPS fell and stayed low after a resolution change). 2026-12-16: checked on every call (above
   // too), not only when a new slot is made: after one change the old slot stayed until a third size came.
   dropStaleSlots(real);
+  const bool settled = !lastNewSlotSeq_ || useSeq_ - lastNewSlotSeq_ > kSizeSettleUses;
+  dropSuperseded(real, appPid, settled ? 0 : kSizeSettleUses);
+  lastNewSlotSeq_ = useSeq_;
   // Cap cached slots at 4 (evict least-recently-used only if needed)
   if (slots_.size() >= 4) {
     auto lruIt = std::min_element(slots_.begin(), slots_.end(),
@@ -802,9 +849,11 @@ bool D3D11Bridge::copyToOutput(vr::IVRDriverDirectModeComponent* real, ID3D11Tex
       locked = true;
     }
     ctx_->CopyResource(dst->tex.Get(), src[e]);
+    if (outputTap_ && e == 0) outputTap_(dst->tex.Get(), slot);
     if (locked) dst->km->ReleaseSync(0);
     outHandles[e] = curSlot_->outSwap[e].rSharedTextureHandles[slot];
   }
+  if (outputTap_) outputTap_(nullptr, 0);
   if (outputNoWait_) ctx_->Flush();
   else waitGpu();
   return true;

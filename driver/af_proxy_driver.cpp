@@ -5,6 +5,7 @@
 
 #include "af_d3d11_bridge.h"
 #include "af_ipc.h"
+#include "af_pose_trace.h"
 
 #include <algorithm>
 #include <array>
@@ -205,6 +206,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
 
   void shutdown() {
     std::lock_guard<std::mutex> lk(realMu_);
+    trace_.releaseGpu();
     bridge_.releaseLocalSwapReferences();
     bridge_.shutdown();
   }
@@ -362,6 +364,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     // 2026-12-02: a doubled call makes the next dt long by our own doing (VD paces Present #2), so only the dt after a
     // single Present shows the app's own rate. 2026-12-04: those go into singleDt_ for the on/off policy (fgPolicyStep).
     presentSeq_++;
+    traceBegin(cfg, t0);
     if (dtMs > 100.0) {
       // 2026-12-05: an isolated stall (VD's 100 ms syncTexture timeout, about once per 45 s in VRChat) no longer turns
       // FG off: each one became an off for >= kOffHold frames and an on again, two visible changes of VD's pacing on
@@ -510,6 +513,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               double end = nt[0];
               for (int i = 1; i < 6; i++) end = std::max(end, nt[i]);
               const double gpu = end - nt[0], ready = end - netPend_.callMs;
+              trace_.setFgTimes(netPend_.callMs, nt[0], end);
               // st.fgTimeMs is updated at the end of Present from the pure FG engine-only GPU time (not here, where
               // nt on Vulkan covers the whole FG+SR command buffer including SR).
               diagNetGpuSum_ += gpu;
@@ -548,6 +552,15 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
           }
           bridge_.setCrop(crop_.on, crop_.x, crop_.y);
           if (bridge_.ingestEyePair(queuedLayers_[0].eye[0].hTexture, queuedLayers_[0].eye[1].hTexture, layer0Info.flags, syncTexture)) {
+            trace_.picture(bridge_.device(), bridge_.context(), bridge_.currentRingView());
+            traceOut_ = 0;
+            if (trace_.on())
+              bridge_.setOutputTap([this](ID3D11Texture2D* left, uint32_t index) {
+                if (left) trace_.output(bridge_.device(), bridge_.context(), traceOut_, left, index);
+                else trace_.outputCopied(bridge_.device(), bridge_.context(), traceOut_);
+              });
+            else
+              bridge_.setOutputTap(nullptr);
             auto poseIt = prevPosesBySlot_.find(activeSlot);
             const bool havePrevPose = (poseIt != prevPosesBySlot_.end() && poseIt->second.valid);
             const bool aggressive = cfg.fgPolicy != "adaptive";
@@ -606,6 +619,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
             // was issued on the D3D11 context so prepareOwnSync's Acquire/Release is ordered behind it on the GPU.
             auto syncForOurPresent = [&]() -> SharedTextureHandle_t {
               const SharedTextureHandle_t own = bridge_.prepareOwnSync();
+              if (auto* r = trace_.cur()) r->syncIdx[traceOut_] = own ? bridge_.lastOwnSyncIndex() + 1 : af::PoseTrace::kCompositorSync;
               if (own) return own;
               // Extreme fallback only (all 32 ring elements busy in VD): make sure our output copy has finished
               // on the GPU before letting VD acquire the compositor's syncTexture.
@@ -624,6 +638,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               double pres1Ms = qpcMsNow() - tp0;
               tlCur_.p1e = tp0 + pres1Ms;
               tlCur_.dbl = 1;
+              if (auto* r = trace_.cur()) r->p1c = tp0, r->p1e = tlCur_.p1e;
               diagAlphaSum_ += alpha;
               logPresentStall("present", pres1Ms, preMs, layer0Info, syncTexture, dtMs);
               diagOut1Count_++;
@@ -640,11 +655,13 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               double tmid0 = qpcMsNow();
               real_->PostPresent(&midThrottle);
               double midPostMs = qpcMsNow() - tmid0;
+              if (auto* r = trace_.cur()) r->midE = tmid0 + midPostMs;
               diagMidPostCount_++;
               diagSumMidPostMs_ += midPostMs;
               if (midPostMs > diagMaxMidPostMs_) diagMaxMidPostMs_ = midPostMs;
 
               SharedTextureHandle_t secondOut[2] = {0, 0};
+              traceOut_ = 1;
               if (bridge_.copyRingToOutput(real_, secondOut)) {
                 submitQueuedWithOutput(secondOut);
                 // 2026-12-02: Present #2 must not wait on the compositor's syncTexture (the real driver acquires it at
@@ -657,6 +674,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
                 const double tp2end = qpcMsNow();
                 double pres2Ms = tp2end - tp20;
                 tlCur_.p2e = tp2end;
+                if (auto* r = trace_.cur()) r->p2c = tp20, r->p2e = tp2end;
                 logPresentStall("present2", pres2Ms, 0.0, layer0Info, syncTexture, dtMs);
                 diagOut2Count_++;
                 diagSumPres2Ms_ += pres2Ms;
@@ -674,6 +692,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               real_->Present(syncForOurPresent());
               double pres1Ms = qpcMsNow() - tp0;
               tlCur_.p1e = tp0 + pres1Ms;
+              if (auto* r = trace_.cur()) r->p1c = tp0, r->p1e = tlCur_.p1e;
               logPresentStall("present", pres1Ms, preMs, layer0Info, syncTexture, dtMs);
               diagOut1Count_++;
               diagSumPres1Ms_ += pres1Ms;
@@ -721,6 +740,11 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
       st.outPresentCount++;
       winOutPresents_++;
     }
+
+    if (auto* r = trace_.cur())
+      r->flags |= (tlCur_.dbl ? af::PoseTrace::kDoubled : 0u) | (compositorFrame ? af::PoseTrace::kCompositor : 0u) |
+                  (fgOn_ ? af::PoseTrace::kFgOn : 0u) | (handled ? af::PoseTrace::kHandled : 0u),
+          r->slot = (uint32_t)lastBridgeSlot_;
 
     if (useBridge && (t0 - diagLastLogMs_ >= 1000.0)) {
       if (diagLastLogMs_ > 0.0 && diagInCount_ > 0) {
@@ -862,6 +886,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     real_->PostPresent(pThrottling);
     double postMs = qpcMsNow() - t0;
     lastPostMs_ = postMs;
+    if (auto* r = trace_.cur()) r->postE = t0 + postMs;
     recordTimeline(t0 + postMs);
     if (postMs > 50.0 && stallLogs_ < 200) {
       stallLogs_++;
@@ -957,6 +982,34 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     std::memcpy(proj, proj_, sizeof(proj_));
     return true;
   }
+  // ---- pose_trace (af_pose_trace.h) ----
+  af::PoseTrace trace_;
+  bool traceDash_ = false;
+  int traceOut_ = 0;  // the Present to VD being prepared: 0 = #1, 1 = #2 (the real frame of a doubled one)
+  void traceBegin(const af::DriverConfig& cfg, double t0) {
+    {
+      std::lock_guard<std::mutex> lk(realMu_);  // against shutdown()
+      // the dashboard opened: what the user saw just before goes to a file
+      if (cfg.dashboardVisible && !traceDash_ && trace_.on()) {
+        float proj[2][4] = {};
+        if (warpProjection(proj)) trace_.dump(proj[0], t0);
+      }
+      traceDash_ = cfg.dashboardVisible;
+      trace_.begin(cfg.poseTrace, (uint64_t)presentSeq_, t0);
+    }
+    af::PoseTrace::Rec* r = trace_.cur();
+    if (!r || queuedLayers_.empty()) return;
+    r->layers = (uint32_t)queuedLayers_.size();
+    r->pred = queuedLayers_[0].eye[0].flHmdPosePredictionTimeInSecondsFromNow;
+    std::memcpy(r->pose, queuedLayers_[0].eye[0].mHmdPose.m, sizeof r->pose);
+    if (cfg.dashboardVisible) r->flags |= af::PoseTrace::kDashboard;
+    if (auto* host = VRServerDriverHost()) {
+      TrackedDevicePose_t p{};
+      host->GetRawTrackedDevicePoses(0.0f, &p, 1);
+      if (p.bPoseIsValid) std::memcpy(r->raw, p.mDeviceToAbsoluteTracking.m, sizeof r->raw);
+    }
+  }
+
   struct TlRec {
     double call = 0, p1e = 0, p2e = 0, postE = 0;
     int dbl = 0;

@@ -113,7 +113,8 @@ struct Sum {
   double avg() const { return n ? sum / n : 0.0; }
 };
 
-// --churn (2026-12-16): the slot lifetime without a headset. Eye size A, then B (A stays until it is stale, then goes),
+// --churn (2026-12-16): the slot lifetime without a headset. Eye size A, then another app's B (A stays until it is stale,
+// then goes), the app of B changes its size (2026-12-30: its old slot goes at once, sizes that alternate stay),
 // releaseIdle (everything goes), A again (the engines load again), an output set that cannot be opened (no set left
 // behind), dropSlotsForPid. Prints this process's VRAM use at each step.
 int runChurn(ID3D11Device* dev, ID3D11DeviceContext* ctx, IDXGIAdapter1* ad, const std::string& model, UINT w, UINT h,
@@ -179,15 +180,31 @@ int runChurn(ID3D11Device* dev, ID3D11DeviceContext* ctx, IDXGIAdapter1* ad, con
   const double mA = vram();
   printf("A 600 frames (%llu SR): %.1f MB, sets live %zu\n", (unsigned long long)sr, mA, fake.sets.size() / 3);
   check(sr > 0, "SR ran on A");
-  sr = run(B, 300, 100);
+  sr = run(B, 300, 101);
   const double mAB = vram();
   printf("B 300 frames (%llu SR): %.1f MB, sets live %zu\n", (unsigned long long)sr, mAB, fake.sets.size() / 3);
   check(fake.sets.size() / 3 == 4, "A's slot still there (both slots' 2 sets each)");
-  run(B, 1600, 100);
+  run(B, 1600, 101);
   const double mB = vram();
   printf("B 1600 frames more: %.1f MB, sets live %zu\n", mB, fake.sets.size() / 3);
   check(fake.sets.size() / 3 == 2, "A's slot dropped as stale while B ran on (no new size needed)");
   check(mB < mAB - 20.0, "VRAM went down with it");
+  // the app of B goes to A: B's slot goes before A's is made, B's output sets (VD may still read them) a little later
+  run(A, 1, 101);
+  check(fake.sets.size() / 3 == 4, "size change: the old slot's output sets still there on the next frame");
+  run(A, 60, 101);
+  const double mC = vram();
+  printf("the app went from B to A, 61 frames: %.1f MB, sets live %zu\n", mC, fake.sets.size() / 3);
+  check(fake.sets.size() / 3 == 2, "size change: the old slot and its output sets gone within a second");
+  check(mC < mAB - 20.0, "size change: VRAM not above one slot's");
+  {
+    const uint32_t made = fake.created;
+    for (int i = 0; i < 200; i++) run(i & 1 ? A : B, 1, 101);
+    printf("sizes alternating every frame, 200 frames: %u sets created, live %zu\n", fake.created - made, fake.sets.size() / 3);
+    check(fake.created - made <= 6 && fake.sets.size() / 3 == 4, "alternating sizes keep both slots (not made again and again)");
+    run(A, 150, 101);
+    check(fake.sets.size() / 3 == 2, "alternating over: one slot left after 150 frames");
+  }
   run(B, 10, 50, true);  // B now takes vrcompositor's frames (the dashboard), then the game goes back to A
   run(A, 1900, 100);
   printf("B marked compositor, A 1900 frames: %.1f MB, sets live %zu\n", vram(), fake.sets.size() / 3);
@@ -320,13 +337,133 @@ int runWarpTest(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
 
 }  // namespace
 
+// --fill <MB> (2026-12-30): a stand-in for a game that keeps the VRAM full: textures of 64 MB up to <MB>, a part of every
+// one read in each frame (45 fps), so all of them have to be resident. Prints once a second how long a frame's GPU work
+// took and where the memory is. Run next to --resize in another process.
+int runFill(ID3D11Device* dev, ID3D11DeviceContext* ctx, IDXGIAdapter1* ad, int mb, int sec) {
+  ComPtr<IDXGIAdapter3> ad3;
+  ad->QueryInterface(IID_PPV_ARGS(&ad3));
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = td.Height = 4096;
+  td.MipLevels = td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  std::vector<ComPtr<ID3D11Texture2D>> t(std::max(1, mb / 64));
+  for (auto& x : t) {
+    ComPtr<ID3D11RenderTargetView> rv;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &x)) || FAILED(dev->CreateRenderTargetView(x.Get(), nullptr, &rv))) return 1;
+    const float c[4] = {0.3f, 0.5f, 0.7f, 1.0f};
+    ctx->ClearRenderTargetView(rv.Get(), c);
+  }
+  ComPtr<ID3D11Texture2D> dst;
+  td.Width = td.Height = 1024;
+  ComPtr<ID3D11Query> q;
+  D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+  if (FAILED(dev->CreateTexture2D(&td, nullptr, &dst)) || FAILED(dev->CreateQuery(&qd, &q))) return 1;
+  const double t0 = nowMs();
+  double last = t0, next = t0;
+  Sum ms;
+  for (uint32_t f = 0; nowMs() - t0 < sec * 1000.0; f++) {
+    const double a = nowMs();
+    for (auto& x : t) {
+      const UINT o = (f % 4) * 1024;
+      const D3D11_BOX b{o, 0, 0, o + 1024, 512, 1};
+      ctx->CopySubresourceRegion(dst.Get(), 0, 0, 0, 0, x.Get(), 0, &b);
+    }
+    ctx->End(q.Get());
+    ctx->Flush();
+    while (ctx->GetData(q.Get(), nullptr, 0, 0) == S_FALSE) Sleep(0);
+    ms.add(nowMs() - a);
+    if (nowMs() - last >= 1000.0) {
+      last = nowMs();
+      DXGI_QUERY_VIDEO_MEMORY_INFO l{}, n{};
+      if (ad3) ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &l), ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &n);
+      printf("fill   t=%5.1f frames=%2u gpu=%6.2f ms (max %6.2f) local=%5.0f MB budget=%5.0f nonlocal=%4.0f\n", (last - t0) / 1000.0,
+             ms.n, ms.sum / ms.n, ms.max, l.CurrentUsage / 1048576.0, l.Budget / 1048576.0, n.CurrentUsage / 1048576.0);
+      ms = {};
+    }
+    next += 1000.0 / 45.0;
+    if (nowMs() > next) next = nowMs();
+    while (nowMs() < next) Sleep(1);
+  }
+  return 0;
+}
+
+// --resize (2026-12-30): SR on while the game's eye size changes (a user report: the fps falls after a Render Scale change
+// and comes back tens of seconds later). Eye sizes 1.0, 0.71, 0.85, 0.6 of --in, 3 s each, the last one to --sec; output
+// size fixed; 90 Hz. Prints once a second: the frames, the slots alive, the VRAM, the SR time, the longest frame.
+int runResize(ID3D11Device* dev, ID3D11DeviceContext* ctx, IDXGIAdapter1* ad, const std::string& model, UINT w, UINT outW, int sec) {
+  ComPtr<IDXGIAdapter3> ad3;
+  ad->QueryInterface(IID_PPV_ARGS(&ad3));
+  const DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  HANDLE hSync;
+  auto sync = makeShared(dev, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, hSync);
+  ComPtr<IDXGIKeyedMutex> syncKm;
+  sync.As(&syncKm);
+  const double part[4] = {1.0, 0.71, 0.85, 0.6};
+  ComPtr<ID3D11Texture2D> eye[4][2];
+  HANDLE hd[4][2];
+  UINT sz[4];
+  for (int k = 0; k < 4; k++) {
+    sz[k] = (UINT)(w * part[k]) & ~3u;
+    for (int e = 0; e < 2; e++) eye[k][e] = makeShared(dev, sz[k], sz[k], fmt, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_SHARED, hd[k][e]);
+  }
+  FakeDirect fake;
+  fake.dev = dev;
+  af::D3D11Bridge bridge;
+  if (!bridge.init()) return 1;
+  double t0 = 0.0, last = 0.0, next = nowMs();
+  const double begin = next;
+  Sum cpu, sr;
+  int step = 0;
+  while (!t0 || nowMs() - t0 < sec * 1000.0) {
+    if (!t0 && nowMs() - begin > 30000.0) return 1;
+    const int want = t0 ? std::min(3, (int)((nowMs() - t0) / 3000.0)) : 0;
+    if (want != step) {
+      step = want;
+      printf("resize t=%5.1f eye size -> %u\n", (nowMs() - t0) / 1000.0, sz[step]);
+    }
+    syncKm->AcquireSync(0, 100);
+    syncKm->ReleaseSync(0);
+    ctx->Flush();
+    const double a = nowMs();
+    vr::SharedTextureHandle_t o[2];
+    if (bridge.ensureOutputSize(&fake, sz[step], sz[step], (uint32_t)fmt, 1, 0, outW, outW, 1, 100)) {
+      bridge.setSrSource(model);
+      if (bridge.ingestEyePair((vr::SharedTextureHandle_t)hd[step][0], (vr::SharedTextureHandle_t)hd[step][1], 0, (vr::SharedTextureHandle_t)hSync) &&
+          bridge.copyRingToOutput(&fake, o))
+        bridge.finishFrame();
+    }
+    cpu.add(nowMs() - a);
+    double et = 0.0;
+    if (bridge.lastSrOnlyMs(et)) sr.add(et);
+    if (!t0 && bridge.lastWasSr()) t0 = last = nowMs(), cpu = {}, sr = {};
+    if (t0 && nowMs() - last >= 1000.0) {
+      last = nowMs();
+      DXGI_QUERY_VIDEO_MEMORY_INFO l{}, n{};
+      if (ad3) ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &l), ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &n);
+      printf("resize t=%5.1f frames=%2u slots=%zu local=%5.0f MB nonlocal=%4.0f sr gpu=%5.2f ms (max %6.2f) longest call=%6.1f ms\n",
+             (last - t0) / 1000.0, cpu.n, fake.sets.size() / 6, l.CurrentUsage / 1048576.0, n.CurrentUsage / 1048576.0,
+             sr.n ? sr.sum / sr.n : 0.0, sr.max, cpu.max);
+      cpu = {}, sr = {};
+    }
+    next += 1000.0 / 90.0;
+    if (nowMs() > next) next = nowMs();
+    while (nowMs() < next) Sleep(1);
+  }
+  bridge.shutdown();
+  return 0;
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);  // the log lines survive a crash
   std::string model = "rec_unet_t4";
   UINT w = 1920, h = 1920, outW = 2712, outH = 2712;
   int hz = 90, sec = 10;
   bool vd = true, log = false;
-  bool churn = false, warpTest = false;
+  bool churn = false, warpTest = false, resize = false;
+  int fillMb = 0;
   bool bgra = false;  // --bgra: B8G8R8A8_UNORM_SRGB eye / output textures (the test pattern's bytes are then B, G, R)
   std::string dumpPath;  // --dump <file>: eye 0's final output after the run (RGBA8, outW x outH), still input
   bool edgeLoad = false;  // --edge-load: static edge-rich input (20-35% pixels over luma threshold) so IN_AA cost is visible
@@ -339,6 +476,8 @@ int main(int argc, char** argv) {
     else if (a == "--sec" && i + 1 < argc) sec = atoi(argv[++i]);
     else if (a == "--churn") churn = true;
     else if (a == "--warptest") warpTest = true;
+    else if (a == "--resize") resize = true;
+    else if (a == "--fill" && i + 1 < argc) fillMb = atoi(argv[++i]);
     else if (a == "--novd") vd = false;
     else if (a == "--log") log = true;
     else if (a == "--dump" && i + 1 < argc) dumpPath = argv[++i];
@@ -383,6 +522,8 @@ int main(int argc, char** argv) {
   }
 
   if (warpTest) return runWarpTest(dev.Get(), ctx.Get());
+  if (fillMb) return runFill(dev.Get(), ctx.Get(), ad.Get(), fillMb, sec);
+  if (resize) return runResize(dev.Get(), ctx.Get(), ad.Get(), model, w, outW, sec);
   if (churn) return runChurn(dev.Get(), ctx.Get(), ad.Get(), model, w, h, outW / (double)w);
 
   FakeDirect fake;

@@ -99,9 +99,14 @@ add_custom_command(TARGET af_srio_bench POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${AF_FG_VK_SPV}" "$<TARGET_FILE_DIR:af_srio_bench>/fg_vk_spv"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:af_srio_bench>/fg_vk_spv/_hlsl")
 
+# The pose flight recorder through the driver's Present path (tools/pose_trace.py reads the result)
+add_executable(af_pose_trace_test driver/test/af_pose_trace_test.cpp driver/af_d3d11_bridge.cpp driver/af_d3d12_stage.cpp driver/af_ipc.cpp)
+target_include_directories(af_pose_trace_test PRIVATE ${OPENVR_DIR}/headers)
+target_link_libraries(af_pose_trace_test af_engine af_vk_sr d3d11 d3d12 dxgi d3dcompiler winmm)
+
 
 # The benches below are development only and absent from the public repository (tools/export_public.py).
-set(AF_TOOL_TARGETS af_interop_test af_srio_bench)
+set(AF_TOOL_TARGETS af_interop_test af_srio_bench af_pose_trace_test)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/bench/vrfgbench.cpp")
 list(APPEND AF_TOOL_TARGETS gpuload vrfgbench native_bench sr_rec_test)
 

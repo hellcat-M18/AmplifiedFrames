@@ -48,6 +48,7 @@ struct DriverConfig {
   float jitterPx = 0.0f;
   int jitterPhases = 8;
   bool dashboardVisible = false;  // runtime state from the GUI (IPC "dashboard_visible" only, never from config.json)
+  bool poseTrace = false;  // record the last 20 s and write them when the dashboard opens (af_pose_trace.h)
   bool verboseLog = false;
 };
 
@@ -96,6 +97,12 @@ class IpcHub {
   void setEcho(bool v) { echo_ = v; }
 
   DriverConfig config();
+  /** Test harnesses (no start()). */
+  void setConfigForTest(const DriverConfig& c, const std::string& dataDir) {
+    std::lock_guard<std::mutex> lk(cfgMu_);
+    cfg_ = c;
+    appDataDir_ = dataDir;
+  }
   void reloadConfigFromDisk();
   RuntimeStats& stats() { return stats_; }
   void requestSnapshot() { snapshotReq_.store(true, std::memory_order_relaxed); }
