@@ -6,6 +6,8 @@
 //   kern_vk verifyseq <model.kvk> <spv dir> W H OW OH <dir> <frames>
 //       (MFSR / B1 models: in<t>.bin, ref<t>.bin and motion.txt from Youtube_MLSR/tools/eval/ref_kern_mfsr.py, frame t
 //       with its motion and jitter through setMfsr)
+//   kern_vk runseq <model.kvk> <spv dir> W H OW OH <dir> <frames> [<out dir>]
+//       (as verifyseq without references: writes out<t>.bin RGBA8; KVK_NO_PAST=1: every frame alone, KVK_RCAS=x)
 //   kern_vk bench <model.kvk> <spv dir> W H OW OH [frames 300] [eyes 2]
 //       (MFSR models: a slow pan + Halton jitter every frame, all K past frames in use after the warm-up)
 //       (GPU timestamps per pass, median over frames; each eye is its own engine with its own history)
@@ -371,6 +373,29 @@ int main(int argc, char** argv) {
                     tag.c_str(), OW, OH);
     }
     return ok ? 0 : 1;
+  }
+  if (mode == "runseq") {  // verifyseq without references: writes out<t>.bin (RGBA8); KVK_NO_PAST=1 drops the past frames
+    if (!sh.m.mfsrK || argc < 10) { fprintf(stderr, "runseq: an MFSR model, <dir> <frames>\n"); return 2; }
+    Engine e;
+    e.init(&sh, W, H, OW, OH);
+    if (const char* r = getenv("KVK_RCAS")) e.rcasBoost = (float)atof(r);
+    const char* np = getenv("KVK_NO_PAST");
+    const bool noPast = np && atoi(np) != 0;
+    const std::string dir = argv[8], outDir = argc > 10 ? argv[10] : argv[8];
+    const int n = atoi(argv[9]);
+    std::ifstream mf(dir + "/motion.txt");
+    for (int t = 0; t < n; t++) {
+      float m[9], j[2];
+      for (float& v : m) mf >> v;
+      mf >> j[0] >> j[1];
+      if (!mf) { fprintf(stderr, "motion.txt: frame %d missing\n", t); return 1; }
+      e.setMfsr(m, t == 0 || noPast, j[0], j[1]);
+      auto o = runVerify(c, e, dir + "/in" + std::to_string(t) + ".bin");
+      std::vector<uint8_t> b(o.size());
+      for (size_t i = 0; i < o.size(); i++) b[i] = (uint8_t)std::lround(std::max(0.0f, std::min(1.0f, o[i])) * 255.0f);
+      std::ofstream(outDir + "/out" + std::to_string(t) + ".bin", std::ios::binary).write((const char*)b.data(), b.size());
+    }
+    return 0;
   }
   if (mode == "run") {
     if (argc < 10) { fprintf(stderr, "run: <in.bin> <out.bin>\n"); return 2; }

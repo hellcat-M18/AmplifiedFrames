@@ -162,8 +162,8 @@ class D3D11Bridge {
   bool srFailedFor(const std::string& model) const { return stage12_.srFailedFor(model); }
   void requestSnapshot() { snapshotPending_ = true; }
   /** fg: rotation-only reprojection of the previous frame to the current frame's pose before generation (kWarpHLSL):
-   *  rot[e] = Rs^T * Rt row-major (source = previous, target = current pose), proj[e] = raw projection tangents
-   *  l, r, t, b. on=false: off. */
+   *  rot[e] = Rs^T * Rt row-major (source = previous, target = current pose), proj[e] = projection tangents
+   *  l, r, t, b (t: the upper edge, b: the lower one, y down; not OpenVR's raw order). on=false: off. */
   struct Warp {
     bool on = false;
     float rot[2][9] = {};

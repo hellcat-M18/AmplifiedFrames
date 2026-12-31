@@ -57,7 +57,7 @@ class PoseTrace {
   struct Header {
     char magic[4];
     uint32_t version, recSize, count, n;
-    float proj[4];  // left eye: raw tangents l, r, t, b
+    float proj[4];  // left eye: tangents l, r, t (upper edge), b (lower), y down
     double qpcMs;   // at the dump, with the local time below
     char localTime[32];
   };

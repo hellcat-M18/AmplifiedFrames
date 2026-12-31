@@ -997,11 +997,19 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     for (int i = 0; i < 9; i++) m[i] = R[i] * s;
   }
 
-  /** Raw projection tangents (l, r, t, b) per eye from the real display component, read once. */
+  /** Projection tangents (l, r, t, b) per eye from the real display component, read once. Here t is the upper edge and
+   *  b the lower one, y down (t < 0 < b), as computeSrHomography and kWarpHLSL use them. OpenVR's names are backwards
+   *  (Driver_API_Documentation.md: "bottom" is the tangent to the top, +Y, edge): hence the swap. Before 2026-12-31 it
+   *  was missing: nothing on a headset with the same view up and down, the past frames shifted wrongly with every head
+   *  turn on the others (Quest 3: 0.97 up, 1.43 down). */
   bool warpProjection(float proj[2][4]) {
     if (!projValid_ && g_realDisplay) {
-      for (int e = 0; e < 2; e++)
-        g_realDisplay->GetProjectionRaw((EVREye)e, &proj_[e][0], &proj_[e][1], &proj_[e][2], &proj_[e][3]);
+      for (int e = 0; e < 2; e++) {
+        float rawTop = 0.0f, rawBottom = 0.0f;
+        g_realDisplay->GetProjectionRaw((EVREye)e, &proj_[e][0], &proj_[e][1], &rawTop, &rawBottom);
+        proj_[e][2] = -rawBottom;
+        proj_[e][3] = -rawTop;
+      }
       projValid_ = true;
       af::IpcHub::instance().log("warp: projection L=(%.3f %.3f %.3f %.3f) R=(%.3f %.3f %.3f %.3f)", proj_[0][0], proj_[0][1],
                                  proj_[0][2], proj_[0][3], proj_[1][0], proj_[1][1], proj_[1][2], proj_[1][3]);

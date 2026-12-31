@@ -37,7 +37,7 @@ import bug_report
 import i18n
 from i18n import N_, tr
 
-APP_VERSION = "0.1.0-pre2"  # the next release; shown in bug reports
+APP_VERSION = "0.1.0-pre3"  # the next release; shown in bug reports
 
 # ---------------------------------------------------------------------------
 # Paths & IPC constants (shared with the driver, driver/af_ipc.cpp)

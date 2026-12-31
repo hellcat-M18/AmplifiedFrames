@@ -34,7 +34,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr double kV = 1000.0 / 90.0;
 UINT kSize = 512;
-constexpr float kTan = 1.2f;
+// the view: uneven like Quest 3's left eye (2026-12-31: on an even one mixed-up edges do not show)
+constexpr float kLeft = 1.376f, kRight = 0.839f, kUp = 0.966f, kDown = 1.428f;
 
 void hr(HRESULT r, const char* what) {
   if (FAILED(r)) {
@@ -151,7 +152,9 @@ struct FakeDisplay : IVRDisplayComponent {
   bool IsDisplayRealDisplay() override { return false; }
   void GetRecommendedRenderTargetSize(uint32_t* w, uint32_t* h) override { *w = *h = kSize; }
   void GetEyeOutputViewport(EVREye, uint32_t*, uint32_t*, uint32_t*, uint32_t*) override {}
-  void GetProjectionRaw(EVREye, float* l, float* r, float* t, float* b) override { *l = *t = -kTan, *r = *b = kTan; }
+  void GetProjectionRaw(EVREye, float* l, float* r, float* t, float* b) override {
+    *l = -kLeft, *r = kRight, *t = -kDown, *b = kUp;  // OpenVR's names are backwards: bottom is the upper edge
+  }
   DistortionCoordinates_t ComputeDistortion(EVREye, float, float) override { return {}; }
   bool ComputeInverseDistortion(HmdVector2_t*, EVREye, uint32_t, float, float) override { return false; }
 };
@@ -244,7 +247,7 @@ struct World {
   void draw(const M3& r, std::vector<uint32_t>& out) const {
     for (UINT y = 0; y < kSize; y++)
       for (UINT x = 0; x < kSize; x++) {
-        const float dx = -kTan + (x + 0.5f) / kSize * 2 * kTan, dy = kTan - (y + 0.5f) / kSize * 2 * kTan, dz = -1.0f;
+        const float dx = -kLeft + (x + 0.5f) / kSize * (kLeft + kRight), dy = kUp - (y + 0.5f) / kSize * (kUp + kDown), dz = -1.0f;
         const float wx = r.m[0][0] * dx + r.m[0][1] * dy + r.m[0][2] * dz, wy = r.m[1][0] * dx + r.m[1][1] * dy + r.m[1][2] * dz,
                     wz = r.m[2][0] * dx + r.m[2][1] * dy + r.m[2][2] * dz;
         const int u = (int)((atan2f(wx, -wz) / 6.2831853f + 0.5f) * W) & (W - 1);

@@ -53,7 +53,7 @@ void main(uint3 g : SV_DispatchThreadID) {
 )";
 
 // 2026-12-03: rotation-only reprojection (fg: the previous frame to the current frame's pose before generation):
-// for each output pixel, the view ray in the target eye space (from the raw projection tangents l, r, t, b; OpenVR
+// for each output pixel, the view ray in the target eye space (from the projection tangents l, r, t = upper, b = lower edge; OpenVR
 // looks down -Z, y up, v down) is rotated by A = Rs^T * Rt into the source eye space and projected back. Translation is
 // ignored. Sampling is bilinear on the UNORM view (sRGB values), edges clamp.
 // 2026-12-16: where the previous frame has nothing for a pixel (its source is outside the texture, or inside the
