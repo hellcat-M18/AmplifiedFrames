@@ -8,17 +8,26 @@
 //   --opens N: the dashboard opens N times during the run, pred is that of late frames before the second one; that
 //   recording must survive the limit of files per start
 // "python tools/pose_trace.py <file> --fault out1|out2|idx|late" breaks the output side of a recording the same way.
+//
+//   af_pose_trace_test <dir> --toggle [--sec 30] [--fg] [--size 1024] [--scale 1.0] [--load N] [--slow] [--matrix]
+//   (2026-12-31, a user report: black squares when SR is turned on, often after on-off-on): SR goes on and off at changing
+//   intervals; the stand-in for VD reads every picture it is handed, as VD does (behind the sync texture), and counts the
+//   frames with pixels far darker than anything in the scene. --scale: the eye size with SR on (Render Scale),
+//   --load N: another device keeps the GPU busy, --slow: seconds between the switches instead of fractions of one,
+//   --matrix: as chosen in the GUI (used only if gpu_check.json has it verified; AF_SR_PATH forces a path)
 #include "../af_proxy_driver.cpp"
 
 #include <timeapi.h>
 
+#include <atomic>
 #include <random>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 constexpr double kV = 1000.0 / 90.0;
-constexpr UINT kSize = 512;
+UINT kSize = 512;
 constexpr float kTan = 1.2f;
 
 void hr(HRESULT r, const char* what) {
@@ -67,7 +76,63 @@ struct FakeVd : IVRDriverDirectModeComponent {
     o->unTextureFlags = 0;
   }
   void GetNextSwapTextureSetIndex(SharedTextureHandle_t[2], uint32_t (*idx)[2]) override { (*idx)[0] = (*idx)[1] = next++ % 3; }
-  void Present(SharedTextureHandle_t) override {
+  // --toggle: what is handed over is read back and looked at a few frames later
+  struct Shot {
+    ComPtr<ID3D11Texture2D> tex;
+    UINT w = 0, h = 0;
+    double t = 0.0;
+    bool used = false;
+  };
+  bool check = false;
+  Shot shot[8];
+  int shotIdx = 0;
+  SharedTextureHandle_t layer = 0;
+  std::unordered_map<SharedTextureHandle_t, ComPtr<ID3D11Texture2D>> syncs, eyes;
+  std::function<void(const Shot&, const uint8_t*, UINT pitch)> onShot;
+  uint32_t syncMissed = 0;
+  void SubmitLayer(const SubmitLayerPerEye_t (&eye)[2]) override { layer = eye[0].hTexture; }
+  void look(Shot& s) {
+    if (!s.used) return;
+    s.used = false;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(s.tex.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+    onShot(s, (const uint8_t*)m.pData, m.RowPitch);
+    ctx->Unmap(s.tex.Get(), 0);
+  }
+  void take(SharedTextureHandle_t sync) {
+    auto open = [&](auto& map, SharedTextureHandle_t h) -> ID3D11Texture2D* {
+      auto& t = map[h];
+      if (!t && FAILED(dev->OpenSharedResource((HANDLE)(uintptr_t)h, IID_PPV_ARGS(&t)))) return nullptr;
+      return t.Get();
+    };
+    auto it = tex.find(layer);
+    ID3D11Texture2D* src = it != tex.end() ? it->second.Get() : layer ? open(eyes, layer) : nullptr;
+    ID3D11Texture2D* st = sync ? open(syncs, sync) : nullptr;
+    if (!src || !st) return;
+    ComPtr<IDXGIKeyedMutex> km;
+    hr(st->QueryInterface(IID_PPV_ARGS(&km)), "vd sync mutex");
+    Shot& s = shot[shotIdx++ % 8];
+    look(s);
+    D3D11_TEXTURE2D_DESC td{};
+    src->GetDesc(&td);
+    if (!s.tex || s.w != td.Width || s.h != td.Height) {
+      D3D11_TEXTURE2D_DESC sd{td.Width, td.Height, 1, 1, td.Format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+      s.tex.Reset();
+      hr(dev->CreateTexture2D(&sd, nullptr, &s.tex), "staging");
+      s.w = td.Width, s.h = td.Height;
+    }
+    if (km->AcquireSync(0, 100) != S_OK) {
+      syncMissed++;
+      return;
+    }
+    ctx->CopyResource(s.tex.Get(), src);
+    km->ReleaseSync(0);
+    ctx->Flush();
+    s.t = qpcMsNow();
+    s.used = true;
+  }
+  void Present(SharedTextureHandle_t sync) override {
+    if (check) take(sync);
     if (taken > qpcMsNow()) sleepUntil(taken);
     taken = vsyncAfter(qpcMsNow());
   }
@@ -182,6 +247,155 @@ struct World {
       }
   }
 };
+
+/** --load: another device drawing over and over, so that our work has to share the GPU. */
+struct Load {
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> th;
+  explicit Load(int n) {
+    for (int i = 0; i < n; i++)
+      th.emplace_back([this] {
+        ComPtr<ID3D11Device> d;
+        ComPtr<ID3D11DeviceContext> c;
+        makeDevice(d, c);
+        D3D11_TEXTURE2D_DESC td{4096, 4096, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+        ComPtr<ID3D11Texture2D> a, b;
+        ComPtr<ID3D11Query> q;
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        hr(d->CreateTexture2D(&td, nullptr, &a), "load");
+        hr(d->CreateTexture2D(&td, nullptr, &b), "load");
+        hr(d->CreateQuery(&qd, &q), "load");
+        while (!stop) {
+          for (int k = 0; k < 12; k++) c->CopyResource(k & 1 ? a.Get() : b.Get(), k & 1 ? b.Get() : a.Get());
+          c->End(q.Get());
+          c->Flush();
+          while (c->GetData(q.Get(), nullptr, 0, 0) == S_FALSE) Sleep(0);
+        }
+      });
+  }
+  ~Load() {
+    stop = true;
+    for (auto& t : th) t.join();
+  }
+};
+
+/** 0 in the middle, 1 on the circle that touches the picture's edges. */
+float fromCentre(UINT x, UINT y, UINT w, UINT h) {
+  const float dx = (x + 0.5f) / w * 2.0f - 1.0f, dy = (y + 0.5f) / h * 2.0f - 1.0f;
+  return sqrtf(dx * dx + dy * dy);
+}
+
+int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool slow, af::DriverConfig cfg) {
+  auto& ipc = af::IpcHub::instance();
+  FakeVd vd;
+  makeDevice(vd.dev, vd.ctx);
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  makeDevice(dev, ctx);
+  auto proxy = std::make_unique<ProxyDirectModeComponent>(&vd);
+  const UINT full = kSize, scaled = (UINT)(kSize * scale) & ~3u;
+  // the scene: [0] at the full size, [1] at the size with SR on. 100 .. 220, nothing darker
+  constexpr int kPics = 24;
+  World world;
+  for (auto& v : world.px) v = (uint8_t)(100 + v * 120 / 255);
+  std::vector<uint32_t> pics[2][kPics];
+  M3 heads[kPics];
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2][2];
+  ComPtr<ID3D11Texture2D> eyeTex[2][2];
+  for (int k = 0; k < (scale < 1.0f ? 2 : 1); k++) {
+    kSize = k ? scaled : full;
+    for (int i = 0; i < kPics; i++) {
+      heads[i] = headAt(i * 22.0);
+      pics[k][i].resize((size_t)kSize * kSize);
+      world.draw(heads[i], pics[k][i]);
+      // black outside the lens circle, as in a headset: a read at a broken coordinate often ends up in a corner
+      for (UINT y = 0; y < kSize; y++)
+        for (UINT x = 0; x < kSize; x++)
+          if (fromCentre(x, y, kSize, kSize) > 1.0f) pics[k][i][(size_t)y * kSize + x] = 0xff000000u;
+    }
+    IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+    for (int e = 0; e < 2; e++) {
+      proxy->CreateSwapTextureSet(4242, &sd, &eye[k][e]);
+      hr(dev->OpenSharedResource((HANDLE)(uintptr_t)eye[k][e].rSharedTextureHandles[0], IID_PPV_ARGS(&eyeTex[k][e])), "eye texture");
+    }
+  }
+  kSize = full;
+  HANDLE hSync = nullptr;
+  auto sync = makeShared(dev.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, hSync);
+  ComPtr<IDXGIKeyedMutex> km;
+  hr(sync.As(&km), "sync mutex");
+
+  double lastSwitch = 0.0, badMsAfter = 0.0;
+  uint32_t shots = 0, bad = 0, saved = 0, switches = 0, srShots = 0, srRan = 0;
+  vd.check = true;
+  vd.onShot = [&](const FakeVd::Shot& s, const uint8_t* px, UINT pitch) {
+    shots++;
+    uint32_t dark = 0;
+    for (UINT y = 0; y < s.h; y++)
+      for (UINT x = 0; x < s.w; x++) dark += px[(size_t)y * pitch + x * 4 + 1] < 60 && fromCentre(x, y, s.w, s.h) < 0.85f;
+    if (!dark) return;
+    bad++;
+    badMsAfter = std::max(badMsAfter, s.t - lastSwitch);
+    if (saved < 12) {
+      char name[260];
+      snprintf(name, sizeof name, "%s\\dark_%02u_%ux%u.pgm", dir, saved++, s.w, s.h);
+      if (FILE* f = nullptr; fopen_s(&f, name, "wb") == 0 && f) {
+        fprintf(f, "P5\n%u %u\n255\n", s.w, s.h);
+        for (UINT y = 0; y < s.h; y++)
+          for (UINT x = 0; x < s.w; x++) fputc(px[(size_t)y * pitch + x * 4 + 1], f);
+        fclose(f);
+      }
+      printf("DARK %u px of %ux%u, %.0f ms after switch %u (%s)\n", dark, s.w, s.h, s.t - lastSwitch, switches, name);
+    }
+  };
+  std::unique_ptr<Load> busy;
+  if (load) busy = std::make_unique<Load>(load);
+  std::mt19937 rnd(7);
+  const double t0 = qpcMsNow();
+  g_t0 = t0;
+  double nextSwitch = t0 + 4000.0;  // the engines load first
+  int frames = 0;
+  for (; qpcMsNow() - t0 < sec * 1000.0; frames++) {
+    if (qpcMsNow() >= nextSwitch) {
+      cfg.srEnabled = !cfg.srEnabled;
+      cfg.jitterPx = cfg.srEnabled ? 1.0f : 0.0f;
+      ipc.setConfigForTest(cfg, dir);
+      lastSwitch = qpcMsNow();
+      switches++;
+      nextSwitch = lastSwitch + (slow ? 1500.0 + rnd() % 3000 : 20.0 + (rnd() % 4 ? rnd() % 400 : rnd() % 2500));
+    }
+    const int k = cfg.srEnabled && scale < 1.0f ? 1 : 0;
+    const UINT w = k ? scaled : full;
+    const int c = frames % (2 * kPics - 2), i = c < kPics ? c : 2 * kPics - 2 - c;
+    srShots += cfg.srEnabled;
+    hr(km->AcquireSync(0, 1000), "sync");
+    for (auto& x : eyeTex[k]) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[k][i].data(), w * 4, 0);
+    km->ReleaseSync(0);
+    ctx->Flush();
+    IVRDriverDirectModeComponent::SubmitLayerPerEye_t l[2] = {};
+    for (int e = 0; e < 2; e++) {
+      l[e].hTexture = eye[k][e].rSharedTextureHandles[0];
+      l[e].bounds = {0.0f, 0.0f, 1.0f, 1.0f};
+      for (int r = 0; r < 3; r++)
+        for (int j = 0; j < 3; j++) l[e].mHmdPose.m[r][j] = heads[i].m[r][j];
+      l[e].flHmdPosePredictionTimeInSecondsFromNow = 0.025f;
+    }
+    proxy->SubmitLayer(l);
+    proxy->Present((SharedTextureHandle_t)hSync);
+    proxy->PostPresent(nullptr);
+    srRan += cfg.srEnabled && proxy->srRanForTest();
+    if (fg) Sleep(8);
+  }
+  for (int i = 0; i < 8; i++) vd.look(vd.shot[vd.shotIdx++ % 8]);
+  printf("toggle: %d app frames (%u with SR on, SR ran in %u), %u switches, %u pictures looked at, %u dark (up to %.0f ms after a switch), %u syncs missed\n",
+         frames, srShots, srRan, switches, shots, bad, badMsAfter, vd.syncMissed);
+  busy.reset();
+  vd.check = false;
+  proxy.reset();
+  const bool ok = !bad && srRan * 2 > srShots;  // without SR (no model, no shaders) there was nothing to test
+  printf(ok ? "TOGGLE OK\n" : "TOGGLE FAILED\n");
+  return ok ? 0 : 1;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -191,7 +405,9 @@ int main(int argc, char** argv) {
   }
   double sec = 12.0;
   int opens = 1;
-  bool fg = false, sr = false, good = false, off = false;
+  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false;
+  float scale = 1.0f;
+  int load = 0;
   for (int i = 2; i < argc; i++) {
     if (std::string(argv[i]) == "--sec" && i + 1 < argc) sec = atof(argv[++i]);
     else if (std::string(argv[i]) == "--opens" && i + 1 < argc) opens = atoi(argv[++i]);
@@ -199,8 +415,15 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--sr") sr = true;
     else if (std::string(argv[i]) == "--good") good = true;
     else if (std::string(argv[i]) == "--off") off = true;
+    else if (std::string(argv[i]) == "--toggle") toggle = true;
+    else if (std::string(argv[i]) == "--slow") slow = true;
+    else if (std::string(argv[i]) == "--matrix") matrix = true;
+    else if (std::string(argv[i]) == "--size" && i + 1 < argc) kSize = (UINT)atoi(argv[++i]) & ~3u;
+    else if (std::string(argv[i]) == "--scale" && i + 1 < argc) scale = (float)atof(argv[++i]);
+    else if (std::string(argv[i]) == "--load" && i + 1 < argc) load = atoi(argv[++i]);
   }
   timeBeginPeriod(1);
+  setvbuf(stdout, nullptr, _IONBF, 0);
   auto& ipc = af::IpcHub::instance();
   ipc.setEcho(true);
   af::DriverConfig cfg;
@@ -208,11 +431,20 @@ int main(int argc, char** argv) {
   cfg.captureDir = "models\\captures";
   cfg.poseTrace = !off;
   cfg.srEnabled = sr;
+  if (matrix) cfg.srPath = "matrix";
   ipc.setConfigForTest(cfg, argv[1]);
   static FakeContext vrctx;
   VRDriverContext() = &vrctx;
   static FakeDisplay disp;
   g_realDisplay = &disp;
+  if (toggle) {
+    cfg.mode = fg ? "fg" : "passthrough";
+    cfg.poseTrace = false;
+    cfg.srEnabled = true;
+    cfg.jitterPx = 1.0f;
+    ipc.setConfigForTest(cfg, argv[1]);
+    return runToggle(argv[1], sec, fg, scale, load, slow, cfg);
+  }
 
   FakeVd vd;
   makeDevice(vd.dev, vd.ctx);

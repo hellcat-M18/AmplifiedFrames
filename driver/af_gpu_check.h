@@ -1,10 +1,10 @@
 #pragma once
-// Which SR path this GPU gets (2026-12-29): the cooperative matrix one ("matrix": entryCM / botCM / headCM) or the plain
-// fp16 one ("compat": entryH / botH / headH). A driver may report VK_KHR_cooperative_matrix and still crash when the
-// pipelines are created, so nothing is decided from the GPU's name or its reported features alone: af_gpu_check.exe (next
-// to the driver DLL, started by the GUI) runs both paths in child processes and writes the result to
-// %LOCALAPPDATA%\AmplifiedFrames\gpu_check.json. The driver only reads that file. No result for this GPU, driver version,
-// shaders or model = "compat".
+// What works on this GPU. SR runs the plain fp16 path ("compat": entryH / botH / headH); the cooperative matrix one
+// ("matrix": entryCM / botCM / headCM) only when the user chose it and it passed (2026-12-31). A driver may report
+// VK_KHR_cooperative_matrix and still crash or give wrong results, so nothing is decided from the GPU's name or its reported
+// features alone: af_gpu_check.exe (next to the driver DLL, started by the GUI) runs the paths in child processes and
+// writes the result to %LOCALAPPDATA%\AmplifiedFrames\gpu_check.json. The driver only reads that file. Matrix not verified
+// for this GPU, driver version, shaders and model = compat.
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -20,12 +20,13 @@
 
 namespace af::gpucheck {
 
-constexpr int kVersion = 1;  // raise when the check itself changes: older results are then ignored
+constexpr int kVersion = 3;  // raise when the check itself changes: older results are then ignored
 
 struct Entry {
   std::string name, key, shaders;
   std::vector<std::string> models;
-  std::string sr, reason;  // "matrix" | "compat" | "none" (no SR on this GPU)
+  std::string sr, reason;  // "compat" | "none" (no SR on this GPU)
+  std::string matrix, matrixReason;  // "" (not verified) | "ok" | "slow" | "wrong" | "failed" | "unsupported"
   double matrixMs = 0, compatMs = 0;
   bool fg = false;
   std::string fgReason;
@@ -89,6 +90,7 @@ inline std::vector<Entry> loadResults(const std::filesystem::path& path) {
       Entry e;
       e.name = g[i]["name"].str(); e.key = g[i]["key"].str(); e.shaders = g[i]["shaders"].str();
       e.sr = g[i]["sr"].str(); e.reason = g[i]["reason"].str();
+      e.matrix = g[i]["matrix"].str(); e.matrixReason = g[i]["matrix_reason"].str();
       e.matrixMs = g[i]["matrix_ms"].num(); e.compatMs = g[i]["compat_ms"].num();
       e.fg = g[i]["fg"].b; e.fgReason = g[i]["fg_reason"].str();
       const Json& m = g[i]["models"];

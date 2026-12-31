@@ -1,8 +1,12 @@
 # Amplified Frames
 
-SteamVR のゲーム映像に、NN による**フレーム生成（2x）**と**超解像**をかけて Virtual Desktop へ渡す、実験的なドライバと GUI です。
+**日本語** | [English](README.en.md)
 
-*Experimental SteamVR proxy driver that adds neural frame generation (2x) and upscaling to PC VR games streamed through Virtual Desktop. The GUI is in English; this document is in Japanese for now.*
+SteamVR のゲーム映像に、NN による**フレーム生成（2x）**と**アップスケール**をかけて Virtual Desktop へ渡す、実験的なドライバと GUI です。
+
+![メイン画面](images/main_ja.png)
+
+*画面の数値は表示例です（RX 7800 XT、片目 2688×2688）。*
 
 > **実験版です。** SteamVR のドライバとして動くため、不具合があると SteamVR が起動しない・映像が乱れることがあります。下の「元に戻す」を先に読んでください。
 
@@ -12,7 +16,7 @@ SteamVR のゲーム映像に、NN による**フレーム生成（2x）**と**�
 |---|---|
 | OS | Windows 11（64-bit） |
 | 接続 | Virtual Desktop Streamer（標準の場所にインストールされたもの）と SteamVR |
-| GPU | Vulkan 1.3 と、シェーダの 16-bit float に対応したもの。フレーム生成には 8-bit 整数の内積命令も必要。`VK_KHR_cooperative_matrix` は、使えれば超解像が速くなりますが必須ではありません。世代ごとの目安は[対応 GPU の目安](#対応-gpu-の目安)を見てください |
+| GPU | Vulkan 1.3 と、シェーダの 16-bit float に対応したもの。フレーム生成には 8-bit 整数の内積命令も必要。`VK_KHR_cooperative_matrix` は、使えればアップスケールが速くなりますが必須ではありません。世代ごとの目安は[対応 GPU の目安](#対応-gpu-の目安)を見てください |
 | 動作確認済み | **Radeon RX 7800 XT のみ**（matrix・compatibility とも）。ほかの GPU（NVIDIA・Intel、行列命令のない世代を含む）は未確認 |
 | ランタイム | Microsoft Visual C++ 2015-2022 再頒布可能パッケージ（x64） |
 
@@ -22,9 +26,15 @@ Steam Link、ALVR、有線接続の HMD には対応していません。
 
 1. zip を好きな場所に展開します（後で動かさないフォルダにしてください）。
 2. `AmplifiedFrames.exe` を起動します。SteamVR へのドライバ登録は自動で済みます。
-3. SteamVR を起動します。すでに動いていた場合は再起動してください。Frame Generation と Upscaling はそれぞれ GUI で切り替えられます。
+3. SteamVR を起動します。すでに動いていた場合は再起動してください。フレーム生成とアップスケールは、それぞれ GUI で切り替えられます。
 
 新しい版を別のフォルダに展開したときも、新しいほうの `AmplifiedFrames.exe` を起動すれば登録先が切り替わります。
+
+### 画面の言語
+
+日本語と英語に対応しています。最初は Windows の表示言語に合わせます。変えるときは、**設定**タブの一番上にある「言語 / Language」で選んでください（すぐに切り替わります）。ログは英語のままです。
+
+`v0.1.0-pre1` の画面は英語だけです。この文書では、`v0.1.0-pre2` からの日本語の表記を使っています。
 
 ### 既定の設定
 
@@ -32,55 +42,62 @@ Steam Link、ALVR、有線接続の HMD には対応していません。
 
 | 項目 | 既定値 |
 |---|---|
-| Frame Generation | 有効（2x） |
-| Upscaling | 有効、Render Scale 100% |
-| RCAS Sharpness | 15%（0.15） |
+| フレーム生成（Frame Generation） | 有効（2x） |
+| アップスケール（Upscaling） | 有効、描画解像度（Render Scale）100% |
+| シャープネス（RCAS Sharpness） | 15% |
 
-Render Scale が 100% のとき、Upscaling は主にアンチエイリアスとして働きます。GPU の負荷を下げたいときは Render Scale を下げてください。
+描画解像度が 100% のとき、アップスケールは主にアンチエイリアスとして働きます。GPU の負荷を下げたいときは、描画解像度を下げてください。
 
-アップスケール先の解像度は、**Virtual Desktop 側の設定**（ヘッドセットの Streaming タブの VR Graphics Quality）で決まります。Render Scale で変わるのはゲームが描く解像度だけで、出力は常に Virtual Desktop が指定する片目の解像度に合わせます。Render Scale は画素数の割合なので、50% なら縦横それぞれ約 71% です。Virtual Desktop の設定を変えたら SteamVR を再起動してください。
+アップスケール先の解像度は、**Virtual Desktop 側の設定**（ヘッドセットの Streaming タブの VR Graphics Quality）で決まります。描画解像度で変わるのはゲームが描く解像度だけで、出力は常に Virtual Desktop が指定する片目の解像度に合わせます。描画解像度は画素数の割合なので、50% なら縦横それぞれ約 71% です。Virtual Desktop の設定を変えたら SteamVR を再起動してください。
 
-GUI の起動中は、SteamVR 全体の解像度倍率を Render Scale の値に置き換え、GUI の終了時に元へ戻します。SteamVR が異常終了した場合などは戻らないことがあるので、そのときは SteamVR の設定で解像度を確認してください。
+GUI の起動中は、SteamVR 全体の解像度倍率を描画解像度の値に置き換え、GUI の終了時に元へ戻します。SteamVR が異常終了した場合などは戻らないことがあるので、そのときは SteamVR の設定で解像度を確認してください。
 
-### GPU の自動チェック
+### アップスケールの計算方法
 
-GUI は起動時に、超解像の 2 つの計算方法をその GPU で実際に動かし、使うほうを決めます。
+アップスケールの計算方法は 2 つあります。設定タブの「アップスケールの計算方法」で選べます（SteamVR の再起動で反映）。
 
-- **matrix**：行列命令（`VK_KHR_cooperative_matrix`）を使う方法。正しく動き、互換モードより遅くないときに選びます。
-- **compatibility**：行列命令を使わない互換モード。画質はほぼ同じです。RX 7800 XT では、超解像の時間が matrix の約 2.1 ms に対して約 2.5 ms でした（片目 1920×1920 → 2712×2712、両目分）。
+- **compatibility**（既定）：行列命令を使わない互換モード。ほとんどの GPU で動きます。
+- **matrix**：行列命令（`VK_KHR_cooperative_matrix`）を使う方法。画質はほぼ同じで、少し速くなります。RX 7800 XT では、互換モードの約 2.5 ms に対して約 2.1 ms でした（片目 1920×1920 → 2712×2712、両目分）。
 
-チェックは初回と、グラフィックドライバや本ソフトの更新などで条件が変わったときだけ行い、数秒で終わります。SteamVR の起動中にチェックした場合、結果が使われるのは次に SteamVR を起動したときからです。
+matrix は、GPU とグラフィックドライバの組み合わせによっては計算結果が壊れ、映像に黒い四角などが出ることがあります。そのため、**matrix を選ぶと検証が始まり、問題がなかったときだけ切り替わります**（約 30 秒、進み具合を表示します）。
 
-結果は Options タブの GPU Compatibility に出ます。Check Again で再チェックでき、映像がおかしいときは SR Compute Path で方法を固定できます（SteamVR の再起動で反映）。GPU が対応していない機能は、理由を GUI に表示します。
+- 検証は SteamVR を終了してから行ってください。
+- 異常が見つかったときや、非対応のとき、互換モードより速くないときは、互換モードのままです。
+- 異常が見つかったときは、表示される「不具合を報告」から知らせてもらえると助かります。
+- グラフィックドライバや本ソフトを更新すると互換モードに戻ります。もう一度 matrix を選ぶと、検証し直します。
+- 検証は短時間なので、まれな異常は見逃すことがあります。映像がおかしいときは compatibility に戻してください。
+
+GPU で使える機能は設定タブの「GPU の対応状況」に出ます。初回と更新後の起動時に、数秒で確認します。GPU が対応していない機能は、理由を GUI に表示します。
 
 ### 対応 GPU の目安
 
-デスクトップ向け GPU の世代ごとの見込みです。**動作を確認したのは RX 7800 XT だけ**で、ほかは各 GPU の対応機能（[Vulkan Hardware Database](https://vulkan.gpuinfo.org/) の Windows での報告など）からの推定です。実際にどちらを使うかは、上の自動チェックで決まります。
+デスクトップ向け GPU の世代ごとの見込みです。**動作を確認したのは RX 7800 XT だけ**で、ほかは各 GPU の対応機能（[Vulkan Hardware Database](https://vulkan.gpuinfo.org/) の Windows での報告など）からの推定です。既定はどの世代も compatibility です。matrix が使えるかは、選んだときの検証で決まります。
 
 | 見込み | NVIDIA | AMD | Intel |
 |---|---|---|---|
-| **matrix** で動く | GeForce RTX 20 / 30 / 40 / 50 | Radeon RX 7000 / 9000 | — |
-| **compatibility** で動く | GeForce GTX 16 | Radeon RX 5000 / 6000、RX Vega、Radeon VII | Arc A / B シリーズ |
+| **matrix** も使える | GeForce RTX 20 / 30 / 40 / 50 | Radeon RX 7000 / 9000 | — |
+| **compatibility** だけ使える | GeForce GTX 16 | Radeon RX 5000 / 6000、RX Vega、Radeon VII | Arc A / B シリーズ |
 | 動かない（シェーダの 16-bit float に非対応） | GeForce GTX 10 以前 | Radeon RX 400 / 500 | — |
 
-- Radeon RX 6000 以前と Intel Arc は、ドライバが行列命令に対応と報告することがありますが、専用の回路がない、または計算の形が合わないため、compatibility になる見込みです。
+- RTX 5080 では、matrix の計算結果が壊れるという報告があります（原因は調査中）。
+- Radeon RX 6000 以前と Intel Arc は、ドライバが行列命令に対応と報告することがありますが、専用の回路がない、または計算の形が合わないため、matrix は使えない見込みです。
 - グラフィックドライバは新しいものを使ってください。古い版では、対応世代でも必要な機能が足りないことがあります。
 - 動くことと、VR で十分な速さが出ることは別です。性能の低い GPU では、処理が間に合わないことがあります。
 
 ### VRChat の推奨設定
 
-描画設定は**普段使っているもののままで、MSAA だけ無効**にしてください（Graphics 設定の Multisample Antialiasing を Disabled）。アンチエイリアスは Upscaling（VASS）が受け持つので、MSAA に使っていた GPU の負荷を減らせます。Upscaling を切って使うときは、MSAA を元に戻してください。
+描画設定は**普段使っているもののままで、MSAA だけ無効**にしてください（Graphics 設定の Multisample Antialiasing を Disabled）。アンチエイリアスはアップスケール（VASS）が受け持つので、MSAA に使っていた GPU の負荷を減らせます。アップスケールを切って使うときは、MSAA を元に戻してください。
 
 ### 元に戻す
 
-GUI の Options タブで **Disable** を押し、SteamVR を再起動します。一度無効にすると、**Enable Driver** を押すまで自動では有効になりません。フォルダを削除するときも、先に Disable を押してください。登録先は `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` で、初回の変更前の内容が同じ場所の `openvrpaths.vrpath.af_backup` に残ります。GUI が開けないときは、この JSON の `external_drivers` から `driver_amplified_frames` の行を消してください。
+GUI の設定タブで **無効化** を押し、SteamVR を再起動します。一度無効にすると、**有効化** を押すまで自動では有効になりません。フォルダを削除するときも、先に「無効化」を押してください。登録先は `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` で、初回の変更前の内容が同じ場所の `openvrpaths.vrpath.af_backup` に残ります。GUI が開けないときは、この JSON の `external_drivers` から `driver_amplified_frames` の行を消してください。
 
 ## モデル
 
 | 名前 | 役割 |
 |---|---|
 | SPIRE 1.7 | フレーム生成 |
-| VASS 1.3 | アンチエイリアスを兼ねた超解像 |
+| VASS 1.3 | アンチエイリアスを兼ねたアップスケール |
 
 重みの扱いは [models/README.md](models/README.md)、学習素材は [DATASETS.md](DATASETS.md) を見てください。
 
@@ -90,7 +107,9 @@ GUI の Options タブで **Disable** を押し、SteamVR を再起動します�
 - フレーム生成を使っているとき、映像が頭の動きとずれて見えること（姿勢ずれ）があります。以前修正しましたが、完全には消せていません。起きたときは、SteamVR のダッシュボードを一度開いて閉じると収まることがあります。
 - フレーム生成は 2x だけです。
 
-報告には GPU、グラフィックドライバの版、HMD、ゲーム名と、`%LOCALAPPDATA%\AmplifiedFrames` のログを添えてください。ログには PC 内のパスが含まれることがあるので、中身を見てから添付してください。
+不具合の報告は、アプリの **不具合を報告** からできます。問題・発生条件・頻度を書いて「作成」を押すと、PC の構成・各ソフトの版・設定・直近のログを加えた文章と、ログの zip ができます。開いた GitHub のページに貼り付けて投稿してください（GitHub のアカウントが必要です）。
+
+アプリが自動で送信することはありません。ユーザー名と機器のシリアル番号は伏せますが、投稿すると誰でも読めるので、中身を見てから投稿してください。
 
 ## ビルド
 
@@ -117,8 +136,8 @@ python -m venv .venv
 
 ```powershell
 .\build\Release\af_interop_test.exe 60                                      # D3D11 と D3D12 の受け渡し
-.\build\Release\af_interop_test.exe --fgsrlive spire_1_7 vass_1_3_tanfxaa 1920 1920 2712 2712  # フレーム生成と超解像
-.\build\Release\af_srio_bench.exe --sr vass_1_3_tanfxaa --edge-load --sec 10  # 超解像
+.\build\Release\af_interop_test.exe --fgsrlive spire_1_7 vass_1_3_tanfxaa 1920 1920 2712 2712  # フレーム生成とアップスケール
+.\build\Release\af_srio_bench.exe --sr vass_1_3_tanfxaa --edge-load --sec 10  # アップスケール
 .\.venv\Scripts\python .\gui\af_app.pyw --selftest
 ```
 
@@ -130,6 +149,6 @@ python -m venv .venv
 
 コードは [MIT](LICENSE) です。モデルの重み（`models/`）は別で、[FSL-1.1-MIT](models/LICENSE.md) です。競合する商用製品・サービスへの組み込み以外は自由に使え、各版は公開から 2 年後に MIT でも使えるようになります（[説明](models/README.md)）。第三者の成果物は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめています。
 
-HMD の姿勢を揺らして超解像の標本を増やす発想は [DLSSVRCHAT](https://github.com/patinbsb/DLSSVRCHAT) を参考にしました（コードは使っていません）。
+HMD の姿勢を揺らしてアップスケールの標本を増やす発想は [DLSSVRCHAT](https://github.com/patinbsb/DLSSVRCHAT) を参考にしました（コードは使っていません）。
 
 Virtual Desktop、SteamVR、VRChat の各権利者とは関係のない、非公式のソフトウェアです。

@@ -139,7 +139,8 @@ def main():
     # 5. Copy GUI script, logo assets, and optional D3D11 HUD helper DLL
     gui_dst = DIST / "gui"
     gui_dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "gui" / "af_app.pyw", gui_dst / "af_app.pyw")
+    for name in ("af_app.pyw", "bug_report.py", "i18n.py"):
+        shutil.copy2(ROOT / "gui" / name, gui_dst / name)
     assets_src = ROOT / "gui" / "assets"
     if assets_src.exists():
         copy_tree_clean(assets_src, gui_dst / "assets")

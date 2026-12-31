@@ -104,6 +104,7 @@ struct Ctx {
   bool hasExecProps = false;
   bool hasIntDot = false;
   bool useCoopMat = true;
+  VkImageUsageFlags testUsage = 0;  // tests that read the engine's images back set TRANSFER_SRC
   bool computeOnlyQueue = false;
   const char* queuePriority = "NORMAL";
   PFN_vkGetCalibratedTimestampsKHR fnCalibratedTs = nullptr;
@@ -535,7 +536,7 @@ static Img makeArrayImage(Ctx* c, uint32_t w, uint32_t h, uint32_t layers, VkFor
   ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt;
   ici.extent = {w, h, 1}; ici.mipLevels = 1; ici.arrayLayers = layers; ici.samples = VK_SAMPLE_COUNT_1_BIT;
   ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-  ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | c->testUsage;
   ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VK(vkCreateImage(c->dev, &ici, nullptr, &im.img));
   VkMemoryRequirements mr;
@@ -1046,6 +1047,12 @@ struct Engine {
   // the per-frame MFSR floats into the GPU buffer (before this eye's passes)
   void preFrame(VkCommandBuffer cb) {
     if (!s->m.mfsrK) return;
+    // the frame before may still be reading (or writing) it: the shared fence orders the shaders, not this write
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     vkCmdUpdateBuffer(cb, mfsrB.b, 0, mfsrHost.size() * 4, mfsrHost.data());
     barrier(cb);
   }

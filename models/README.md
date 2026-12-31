@@ -3,7 +3,7 @@
 | ファイル | 内容 |
 |---|---|
 | `fg/spire_1_7.json`, `fg/spire_1_7.bin` | SPIRE 1.7（フレーム生成） |
-| `sr/vass_1_3_tanfxaa/` | VASS 1.3（超解像） |
+| `sr/vass_1_3_tanfxaa/` | VASS 1.3（アップスケール） |
 
 学習素材は [DATASETS.md](../DATASETS.md) を見てください。
 

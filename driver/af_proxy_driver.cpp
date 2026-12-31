@@ -201,6 +201,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     af::IpcHub::instance().stats().activeComponentKind = 1;
     af::IpcHub::instance().log("Wrapped IVRDriverDirectModeComponent (%p)", (void*)real_);
   }
+  bool srRanForTest() const { return bridge_.lastWasSr(); }  // af_pose_trace_test
 
   ~ProxyDirectModeComponent() { shutdown(); }
 

@@ -28,6 +28,10 @@ struct VkSet {
   ImportedImage ring[2][2], mid[2], out[2];
 };
 
+// where a submit waits for the shared fence. The barriers that take the shared textures over start from the same stage:
+// from TOP_OF_PIPE they would not wait for it (2026-12-31)
+constexpr VkPipelineStageFlags kWaitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
 int fmtKind(DXGI_FORMAT f) {  // 0 RGBA8, 1 BGRA8, -1 other
   switch (f) {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
@@ -59,8 +63,9 @@ struct VkSr::Impl {
   uint32_t srGen = 1;
   std::string model, spv;
   int botMode = 1;
-  std::string srPath = "auto", srSpvDir;
-  gpucheck::Entry check;  // the stored result for this device ("auto" only; key empty = none)
+  std::string srPath = "compat", srSpvDir;
+  bool srForced = false;  // srPath whatever the stored result says (tests)
+  gpucheck::Entry check;  // the stored result for this device (key empty = none)
 
   std::unique_ptr<fgvk::Ctx> fgCtx;
   std::unique_ptr<fgvk::FgVkEngine> fg;
@@ -110,6 +115,7 @@ struct VkSr::Impl {
     s.es.clear();
     Shared& shK = shared(s.sh);
     s.es.resize(2);
+    std::lock_guard<std::mutex> lk(qMtx);  // Engine::init uses c.pool + c.queue, as Shared::init does
     for (int e = 0; e < 2; e++) {
       s.es[e].init(&shK, s.w, s.h, s.ow, s.oh);
       s.es[e].setDirectIo(s.ring[e][0].view, s.ring[e][1].view, s.out[e].view,
@@ -182,16 +188,15 @@ void VkSr::init(const LUID& luid, HANDLE fenceNt, const std::string& modelDir, c
   Impl& d = *d_;
   d.log = std::move(log);
   d.c.coopMatGate = [&d](VkPhysicalDevice pd) {
-    if (d.srPath != "auto") return d.srPath == "matrix";
+    if (d.srForced) return d.srPath == "matrix";
     const std::string key = gpucheck::deviceKey(pd);
     const auto all = gpucheck::loadResults(gpucheck::resultPath());
     if (const auto* e = gpucheck::find(all, key, gpucheck::shaderHash(d.srSpvDir))) d.check = *e;
-    return d.check.sr == "matrix";
+    return d.srPath == "matrix" && d.check.matrix == "ok";
   };
   d.c.init(&luid, queueMode);
-  d.logf("VkSr: SR path %s (%s%s%s)", d.c.useCoopMat ? "matrix" : "compat", d.srPath.c_str(),
-         d.srPath != "auto" ? "" : d.check.key.empty() ? ", GPU not checked yet" : ", checked",
-         d.check.reason.empty() ? "" : (": " + d.check.reason).c_str());
+  d.logf("VkSr: SR path %s (%s)", d.c.useCoopMat ? "matrix" : "compat",
+         d.srForced ? "forced" : d.c.useCoopMat ? "verified" : d.srPath == "matrix" ? "matrix chosen, not verified on this GPU driver" : "chosen");
   d.logf("VkSr: queue family %u (%s), global priority %s", d.c.qfam,
          d.c.computeOnlyQueue ? "async compute" : "graphics+compute", d.c.queuePriority);
 
@@ -241,7 +246,9 @@ void VkSr::init(const LUID& luid, HANDLE fenceNt, const std::string& modelDir, c
 }
 
 void VkSr::setSrPath(const std::string& path, const std::string& srSpvDir) {
-  d_->srPath = (path == "matrix" || path == "compat") ? path : "auto";
+  d_->srForced = path.rfind("force-", 0) == 0;
+  const std::string p = d_->srForced ? path.substr(6) : path;
+  d_->srPath = p == "matrix" ? p : "compat";
   d_->srSpvDir = srSpvDir;
 }
 bool VkSr::hasIntDot() const { return d_ && d_->c.dev && d_->c.hasIntDot; }
@@ -258,12 +265,12 @@ void VkSr::initSr(const std::string& modelDir, const std::string& spvDir) {
     int32_t h[16] = {};
     mf.read((char*)h, sizeof h);
     if (!mf) kvkFail("cannot read %s", d.model.c_str());
-    if (d.srPath == "auto" && d.check.sr == "none") kvkFail("SR does not work on this GPU: %s", d.check.reason.c_str());
+    if (!d.srForced && d.check.sr == "none") kvkFail("SR does not work on this GPU: %s", d.check.reason.c_str());
     bool matrix = d.c.useCoopMat;
-    if (matrix && d.srPath == "auto") {  // another model than the checked ones: other pipelines
+    if (matrix && !d.srForced) {  // another model than the checked ones: other pipelines
       const std::string mh = gpucheck::modelHash(d.model);
       matrix = std::find(d.check.models.begin(), d.check.models.end(), mh) != d.check.models.end();
-      if (!matrix) d.logf("VkSr: this model was not checked yet: SR path compat");
+      if (!matrix) d.logf("VkSr: this model was not verified: SR path compat");
     }
     d.botMode = !matrix ? 3 : h[11] ? 2 : 1;  // qat8 models: the int8 3x3
   }
@@ -455,9 +462,9 @@ bool VkSr::submit(int set, int parity, uint64_t waitValue, uint64_t signalValue,
     s.es[e].rcasBoost = rcas;
     VkImage inImg = useMid ? s.mid[e].img : s.ring[e][inSlot].img;
     imgBarrier(cb, inImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
-               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+               VK_ACCESS_SHADER_READ_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     imgBarrier(cb, s.out[e].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
-               VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+               VK_ACCESS_SHADER_WRITE_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (s.es[e].s->m.mfsrK) {
       const float sx = (float)s.w / (float)s.ow;
       const float sy = (float)s.h / (float)s.oh;
@@ -494,7 +501,7 @@ bool VkSr::submit(int set, int parity, uint64_t waitValue, uint64_t signalValue,
   tsi.pWaitSemaphoreValues = &waitVal;
   tsi.signalSemaphoreValueCount = 1;
   tsi.pSignalSemaphoreValues = &signalValue;
-  VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  VkPipelineStageFlags ws = kWaitStage | VK_PIPELINE_STAGE_TRANSFER_BIT;  // transfer: Engine::preFrame's buffer update
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.pNext = &tsi;
   si.waitSemaphoreCount = 1;
@@ -546,13 +553,13 @@ bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64
   for (int e = 0; e < 2; e++) {
     for (int p = 0; p < 2; p++)
       imgBarrier(cb, s.ring[e][p].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
-                 VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                 VK_ACCESS_SHADER_READ_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (thenSr)
       imgBarrier(cb, s.mid[e].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
                  VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                 kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     imgBarrier(cb, s.out[e].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
-               VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+               VK_ACCESS_SHADER_WRITE_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
   }
 
   // Record FG pass into mid (if thenSr) or out directly (FG-only).
@@ -611,7 +618,7 @@ bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64
   tsi.pWaitSemaphoreValues = &waitValue;
   tsi.signalSemaphoreValueCount = 1;
   tsi.pSignalSemaphoreValues = &signalValue;
-  VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  VkPipelineStageFlags ws = kWaitStage | VK_PIPELINE_STAGE_TRANSFER_BIT;  // transfer: Engine::preFrame's buffer update
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.pNext = &tsi;
   si.waitSemaphoreCount = 1;

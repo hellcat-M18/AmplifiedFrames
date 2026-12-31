@@ -143,6 +143,7 @@ bool D3D12Stage::init(ID3D11Device* dev11, LogFn logFn) {
       FAILED(hr = dev_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence12_))) ||
       FAILED(hr = dev_->CreateSharedHandle(fence12_.Get(), nullptr, GENERIC_ALL, nullptr, &fenceHandle_)) ||
       FAILED(hr = dev5->OpenSharedFence(fenceHandle_, IID_PPV_ARGS(&fence11_))) ||
+      FAILED(hr = dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&idleFence_))) ||
       FAILED(hr = dev_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&vkFgFence_))) ||
       FAILED(hr = dev_->CreateSharedHandle(vkFgFence_.Get(), nullptr, GENERIC_ALL, nullptr, &vkFgFenceHandle_))) {
     log("D3D12Stage: shared fence failed 0x%08lx", (unsigned long)hr);
@@ -248,10 +249,12 @@ bool D3D12Stage::createPipeline() {
 }
 
 void D3D12Stage::waitIdle() {
-  if (!q_ || !fence12_) return;
-  const uint64_t v = ++fenceValue_;
-  if (FAILED(q_->Signal(fence12_.Get(), v))) return;
-  if (fence12_->GetCompletedValue() < v && SUCCEEDED(fence12_->SetEventOnCompletion(v, ev_)))
+  // its own fence: on the shared one this value could arrive before those the D3D11 and Vulkan queues still have to
+  // signal, and everything waiting for them would start too early
+  if (!q_ || !idleFence_) return;
+  const uint64_t v = ++idleValue_;
+  if (FAILED(q_->Signal(idleFence_.Get(), v))) return;
+  if (idleFence_->GetCompletedValue() < v && SUCCEEDED(idleFence_->SetEventOnCompletion(v, ev_)))
     WaitForSingleObject(ev_, 1000);
 }
 
@@ -350,6 +353,7 @@ void D3D12Stage::shutdown() {
   fence11_.Reset();
   fence12_.Reset();
   vkFgFence_.Reset();
+  idleFence_.Reset();
   q_.Reset();
   dev_.Reset();
   if (fenceHandle_) CloseHandle(fenceHandle_);
@@ -546,7 +550,7 @@ VkSr* D3D12Stage::ensureVk() {
   if (!vk_) {
     auto v = std::make_unique<VkSr>();
     const char* envPath = std::getenv("AF_SR_PATH");  // the benches: matrix | compat
-    v->setSrPath(envPath && envPath[0] ? envPath : srPath_, narrow(Dxc::moduleDir()) + "\\kern_vk_spv");
+    v->setSrPath(envPath && envPath[0] ? "force-" + std::string(envPath) : srPath_, narrow(Dxc::moduleDir()) + "\\kern_vk_spv");
     v->init(dev_->GetAdapterLuid(), fenceHandle_, "", "", [this](const char* m) { log("%s", m); }, vkFgFenceHandle_,
             vkQueueMode_);
     vk_ = std::move(v);

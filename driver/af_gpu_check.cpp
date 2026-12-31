@@ -1,22 +1,28 @@
-// af_gpu_check.exe (2026-12-29): finds out which SR path works on each GPU and writes gpu_check.json (af_gpu_check.h).
-// Started by the GUI. Without --force it does nothing when the stored result still fits.
-//   af_gpu_check [--force] [--out <json>] --spv <kern_vk_spv dir> --model <model.kvk> [--model ...]
+// af_gpu_check.exe (2026-12-29): finds out what works on each GPU and writes gpu_check.json (af_gpu_check.h).
+//   af_gpu_check [--force] [--matrix] [--out <json>] --spv <kern_vk_spv dir> --model <model.kvk> [--model ...]
+// Without --matrix (each start of the GUI): SR's compat path, a few seconds, nothing when the stored result still fits.
+// With it (the user chose the matrix path): that path too, about 25 s, with lines "PROGRESS <0..1>" on stdout.
 // Exit code: 0 = the file is up to date, 1 = failed (nothing usable written), 3 = another check is running.
 //
-// Each trial is a child process (--child compat|matrix), so that a crash or a hang in the graphics driver ends only that
-// child:
+// Each trial is a child process (--child compat|matrix|soak), so that a crash or a hang in the graphics driver ends only
+// that child:
 //   compat  the plain fp16 path on a device without the extension, as the driver creates it: finishes, and the picture
 //           is close to a bilinear enlargement of the input
 //   matrix  the cooperative matrix pipelines with the driver's settings, then both paths on the same frames: the same
 //           picture, and not slower
-// "compat" is written before the matrix trial starts: if the whole PC goes down there, the next start does not try again.
-// AF_GPU_CHECK_FAULT=crash|hang|wrong|slow|compat|die makes a trial fail on purpose (tests; die = the parent ends during
-// the matrix trial).
+//   soak    the matrix path as in use (90 fps, pauses) for 20 s: the same input must give the same result throughout
+// "failed" is written before the matrix trials start: whatever ends them, the path stays unused.
+// AF_GPU_CHECK_FAULT=crash|hang|wrong|slow|compat|die|late|latesmall|unsupported makes a trial fail on purpose (tests; die = the parent
+// ends during the matrix trial, late / latesmall = NaN / small errors some seconds into the soak).
 #include "kern_vk_engine.h"
 
 #include "af_gpu_check.h"
 
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <random>
+#include <thread>
 
 using namespace af::gpucheck;
 
@@ -31,7 +37,7 @@ std::string fault() {
 }
 
 struct Args {
-  bool force = false;
+  bool force = false, matrix = false;
   std::string out, spv, child, luid, result;
   std::vector<std::string> models;
 };
@@ -138,6 +144,150 @@ std::vector<double> timePaths(Ctx& c, std::vector<Shared*> paths) {
   return med;
 }
 
+/** The matrix path as a headset uses it: both eyes at 90 fps for kSoakS, the later part with SR's pauses. On an RTX 5080
+    the results broke some seconds in, for tenths of a second at a time, after the few frames of the other trial had been
+    right (2026-12-31, WORKLOG). The input never changes, so the network's output must not either: every frame's is read
+    back and compared with an early one. "" = right throughout, else what happened; stats: what was looked at. */
+constexpr double kSoakS = 20, kSteadyS = 7, kFrameS = 1.0 / 90.0;
+
+std::string soak(Ctx& c, const std::string& model, const std::string& spv, std::string& stats) {
+  using Clock = std::chrono::steady_clock;
+  const uint32_t W = 1920, H = 1920, OW = 2712, OH = 2712;
+  constexpr int N = 3;  // frames in flight
+  c.testUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  Shared s;
+  s.init(&c, model, spv, true, 1, false, true, true, true);
+  if (!s.m.mfsrK) { s.destroy(); c.testUsage = 0; return ""; }  // older models: not what the driver uses
+  Img in[2], out[2];
+  std::vector<Engine> es(2);
+  const auto pic = picture(W, H, 0, 0);
+  Buf up = c.buffer(pic.size(), false);
+  c.upload(up, pic.data(), pic.size());
+  const uint32_t layers = 3;
+  for (int e = 0; e < 2; e++) {
+    in[e] = makeArrayImage(&c, W, H, 1, VK_FORMAT_R8G8B8A8_UNORM);
+    out[e] = makeArrayImage(&c, OW, OH, 1, VK_FORMAT_R8G8B8A8_UNORM);
+    VkCommandBuffer cb = c.begin();
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; r.imageExtent = {W, H, 1};
+    vkCmdCopyBufferToImage(cb, up.b, in[e].img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    c.submitWait(cb);
+    es[e].init(&s, W, H, OW, OH);
+    es[e].setDirectIo(in[e].view, in[e].view, out[e].view);
+  }
+  const uint32_t fw = es[0].fw, fh = es[0].fh;
+  const size_t perEye = (size_t)fw * fh * layers * 4;  // fp16 values
+  struct Slot { Buf rb; VkCommandBuffer cb{}; VkFence fence{}; bool busy = false; long frame = 0; };
+  Slot sl[N];
+  VkCommandPool pool;
+  VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pi.queueFamilyIndex = c.qfam;
+  VK(vkCreateCommandPool(c.dev, &pi, nullptr, &pool));
+  for (auto& x : sl) {  // cached memory: the CPU reads all of it
+    x.rb.size = perEye * 2 * 2;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bci.size = x.rb.size; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VK(vkCreateBuffer(c.dev, &bci, nullptr, &x.rb.b));
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c.dev, x.rb.b, &mr);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = c.memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    VK(vkAllocateMemory(c.dev, &mai, nullptr, &x.rb.m)); VK(vkBindBufferMemory(c.dev, x.rb.b, x.rb.m, 0));
+    VK(vkMapMemory(c.dev, x.rb.m, 0, VK_WHOLE_SIZE, 0, &x.rb.map));
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VK(vkAllocateCommandBuffers(c.dev, &cai, &x.cb));
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK(vkCreateFence(c.dev, &fi, nullptr, &x.fence));
+  }
+  auto val = [](uint16_t h) {  // fp16 -> float; NaN / Inf come out huge
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 31 ? 1e9f : e ? std::ldexp(1.0f + m / 1024.0f, e - 15) : std::ldexp(m / 1024.0f, -14);
+    return h & 0x8000 ? -v : v;
+  };
+  std::vector<uint16_t> ref;
+  long frames = 0, differ = 0, badFrames = 0;
+  std::string res;
+  const auto t0 = Clock::now();
+  auto secs = [&] { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+  auto collect = [&](Slot& x) {
+    if (!x.busy) return;
+    VK(vkWaitForFences(c.dev, 1, &x.fence, VK_TRUE, ~0ull)); VK(vkResetFences(c.dev, 1, &x.fence));
+    x.busy = false;
+    const uint16_t* v = (const uint16_t*)x.rb.map;
+    if (x.frame < 8) return;  // the past frames are still filling up
+    if (ref.empty()) {
+      ref.assign(v, v + perEye * 2);
+      for (uint16_t h : ref) if ((h & 0x7c00) == 0x7c00) { res = "not a number in the first frames"; break; }
+      return;
+    }
+    frames++;
+    if (!memcmp(v, ref.data(), ref.size() * 2)) return;
+    differ++;
+    long bad = 0;
+    for (size_t i = 0; i < ref.size(); i++)
+      if (v[i] != ref[i]) { const float a = val(v[i]), b = val(ref[i]); bad += !(std::fabs(a - b) <= 0.05f + 0.05f * std::fabs(b)); }
+    if (bad < 16) return;
+    badFrames++;
+    char b[160];
+    snprintf(b, sizeof b, "%ld of %zu values wrong in frame %ld, after %.1f s", bad, ref.size(), x.frame, secs());
+    if (res.empty()) res = b;
+  };
+  std::mt19937 rnd(1);
+  auto next = Clock::now();
+  double pauseAt = kSteadyS;
+  long f = 0;
+  for (; res.empty() && secs() < kSoakS; f++) {
+    if (secs() >= pauseAt) {
+      for (auto& x : sl) collect(x);
+      Sleep(rnd() % 4 ? rnd() % 300 : rnd() % 900);
+      pauseAt = secs() + (8 + rnd() % 50) * kFrameS;
+      next = Clock::now();
+    }
+    std::this_thread::sleep_until(next);
+    next = std::max(next + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kFrameS)), Clock::now());
+    Slot& x = sl[f % N];
+    collect(x);
+    VK(vkResetCommandBuffer(x.cb, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkBeginCommandBuffer(x.cb, &bi));
+    if (f == 300 && (fault() == "late" || fault() == "latesmall")) {  // the last 3x3 layer's weights: NaN, or slightly off
+      vkCmdFillBuffer(x.cb, s.wtsH.b, (VkDeviceSize)s.m.bot(es[0].rIndex, s.m.nBot - 1) * 2, 64, fault() == "late" ? 0x7e007e00u : 0x34003400u);
+    }
+    barrier(x.cb);
+    const float still[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (auto& e : es) { e.ringCur = (int)(f & 1); e.setMfsr(still, f == 0, 0, 0); }
+    recordEyes(x.cb, es, true);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(x.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    for (int e = 0; e < 2; e++) {
+      VkBufferImageCopy r{};
+      r.bufferOffset = perEye * 2 * e;
+      r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}; r.imageExtent = {fw, fh, 1};
+      vkCmdCopyImageToBuffer(x.cb, es[e].prmTex.img, VK_IMAGE_LAYOUT_GENERAL, x.rb.b, 1, &r);
+    }
+    // the next frame writes the picture just read
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(x.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(x.cb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &x.cb;
+    VK(vkQueueSubmit(c.queue, 1, &si, x.fence));
+    x.busy = true; x.frame = f;
+    for (auto& e : es) e.advance();
+  }
+  for (auto& x : sl) collect(x);
+  char st[128];
+  snprintf(st, sizeof st, "%ld frames in %.0f s, %ld not identical, %ld wrong", frames, secs(), differ, badFrames);
+  stats = st;
+  VK(vkDeviceWaitIdle(c.dev));
+  for (auto& x : sl) { c.free(x.rb); vkDestroyFence(c.dev, x.fence, nullptr); }
+  vkDestroyCommandPool(c.dev, pool, nullptr);
+  c.free(up);
+  for (int e = 0; e < 2; e++) { es[e].destroy(); in[e].destroy(c.dev); out[e].destroy(c.dev); }
+  s.destroy();
+  c.testUsage = 0;
+  return res;
+}
+
 /** Writes "ok|wrong|error \n text \n matrix ms \n compat ms" to a.result; the child's exit code tells a crash. */
 int child(const Args& a) {
   auto finish = [&](const char* what, const std::string& text, double m = 0, double p = 0) {
@@ -146,7 +296,7 @@ int child(const Args& a) {
     f.close();
     return 0;
   };
-  const bool matrix = a.child == "matrix";
+  const bool matrix = a.child == "matrix" || a.child == "soak";
   if (matrix && fault() == "crash") { volatile int* z = nullptr; *z = 1; }
   if (matrix && (fault() == "hang" || fault() == "die")) Sleep(INFINITE);
   if (!matrix && fault() == "compat") { volatile int* z = nullptr; *z = 1; }
@@ -157,6 +307,12 @@ int child(const Args& a) {
     Ctx c;
     c.init(luid, 0, matrix);
     if (matrix && !c.useCoopMat) return finish("error", "the device does not offer the matrix size");
+    if (a.child == "soak") {
+      std::string stats;
+      const std::string r = soak(c, a.models[0], a.spv, stats);
+      c.destroy();
+      return r.empty() ? finish("ok", stats) : finish("wrong", r);
+    }
     double mMs = 0, pMs = 0;
     for (const auto& model : a.models) {
       Shared half, cm;
@@ -212,9 +368,10 @@ int child(const Args& a) {
 
 // ---- the parent -----------------------------------------------------------------------------------------------------
 
-struct Trial { bool ok = false; std::string why; double matrixMs = 0, compatMs = 0; };
+struct Trial { bool ok = false, wrong = false; std::string why; double matrixMs = 0, compatMs = 0; };
 
-Trial runChild(const Args& a, const char* what, const std::string& luid) {
+/** progress: called with the seconds so far, about ten times a second. */
+Trial runChild(const Args& a, const char* what, const std::string& luid, const std::function<void(double)>& progress = {}) {
   Trial t;
   char exe[MAX_PATH] = {}, tmpDir[MAX_PATH] = {};
   GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -240,7 +397,13 @@ Trial runChild(const Args& a, const char* what, const std::string& luid) {
   if (std::string(what) == "matrix" && fault() == "die") { Sleep(500); TerminateProcess(GetCurrentProcess(), 9); }
   DWORD code = 0;
   const DWORD limit = fault() == "hang" ? 3000 : kTimeoutMs;
-  if (WaitForSingleObject(pi.hProcess, limit) != WAIT_OBJECT_0) {
+  const ULONGLONG t0 = GetTickCount64();
+  DWORD w = WAIT_TIMEOUT;
+  while (w == WAIT_TIMEOUT && GetTickCount64() - t0 < limit) {
+    if (progress) progress((GetTickCount64() - t0) / 1000.0);
+    w = WaitForSingleObject(pi.hProcess, 100);
+  }
+  if (w != WAIT_OBJECT_0) {
     TerminateProcess(pi.hProcess, 1);
     WaitForSingleObject(pi.hProcess, 5000);
     t.why = "no answer in time";
@@ -256,7 +419,7 @@ Trial runChild(const Args& a, const char* what, const std::string& luid) {
       t.why = "no result";
     } else {
       std::getline(f, text); std::getline(f, m); std::getline(f, p);
-      t.ok = st == "ok"; t.why = text;
+      t.ok = st == "ok"; t.wrong = st == "wrong"; t.why = text;
       t.matrixMs = atof(m.c_str()); t.compatMs = atof(p.c_str());
     }
   }
@@ -285,7 +448,8 @@ void writeResults(const std::filesystem::path& path, const std::vector<Entry>& v
     s += std::string(i ? "," : "") + "\n  {\"name\": \"" + esc(e.name) + "\", \"key\": \"" + e.key + "\", \"shaders\": \"" + e.shaders +
          "\", \"models\": [";
     for (size_t k = 0; k < e.models.size(); k++) s += std::string(k ? ", " : "") + "\"" + e.models[k] + "\"";
-    s += "],\n   \"sr\": \"" + e.sr + "\", \"reason\": \"" + esc(e.reason) + "\", " + ms + ", \"fg\": " + (e.fg ? "true" : "false") +
+    s += "],\n   \"sr\": \"" + e.sr + "\", \"reason\": \"" + esc(e.reason) + "\", \"matrix\": \"" + e.matrix +
+         "\", \"matrix_reason\": \"" + esc(e.matrixReason) + "\",\n   " + ms + ", \"fg\": " + (e.fg ? "true" : "false") +
          ", \"fg_reason\": \"" + esc(e.fgReason) + "\"}";
   }
   s += "\n]}\n";
@@ -328,76 +492,108 @@ int check(const Args& a) {
   const std::vector<Entry> old = loadResults(path);
   std::vector<Entry> now;
   bool changed = false;
-  for (auto pd : pds) {
-    VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+  auto usable = [](const VkPhysicalDeviceProperties& p, const VkPhysicalDeviceIDProperties& id) {
+    return p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && id.deviceLUIDValid;
+  };
+  auto props = [](VkPhysicalDevice pd, VkPhysicalDeviceIDProperties& idp) {
+    idp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     pp.pNext = &idp;
     vkGetPhysicalDeviceProperties2(pd, &pp);
-    if (pp.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || !idp.deviceLUIDValid) continue;
+    return pp.properties;
+  };
+  // the matrix path is verified on the graphics cards; on the CPU's own graphics only when there is no card
+  auto isCard = [](const VkPhysicalDeviceProperties& p) { return p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; };
+  int cards = 0, others = 0, done = 0;
+  for (auto pd : pds) {
+    VkPhysicalDeviceIDProperties idp;
+    const auto p = props(pd, idp);
+    if (usable(p, idp)) (isCard(p) ? cards : others)++;
+  }
+  for (auto pd : pds) {
+    VkPhysicalDeviceIDProperties idp;
+    const auto p = props(pd, idp);
+    if (!usable(p, idp)) continue;
     Entry e;
-    e.name = pp.properties.deviceName;
+    e.name = p.deviceName;
     e.key = deviceKey(pd);
     e.shaders = shaders;
     e.models = models;
     if (find(now, e.key, shaders)) continue;  // two of the same card
-    const Entry* o = a.force ? nullptr : find(old, e.key, shaders);
-    if (o && std::all_of(models.begin(), models.end(), [&](const std::string& m) {
-          return std::find(o->models.begin(), o->models.end(), m) != o->models.end(); })) {
-      now.push_back(*o);
-      printf("%s: up to date (%s)\n", e.name.c_str(), o->sr.c_str());
-      continue;
-    }
-    changed = true;
-    printf("%s: checking\n", e.name.c_str());
-
-    std::string miss = Ctx::missingFeatures(pd);
-    for (const char* x : {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME})
-      if (!Ctx::hasExtension(pd, x)) miss += (miss.empty() ? "" : ", ") + std::string(x);
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    f2.pNext = &f13;
-    if (miss.empty()) {
-      vkGetPhysicalDeviceFeatures2(pd, &f2);
-      if (!f13.shaderIntegerDotProduct) e.fgReason = "missing: 8-bit integer dot product";
-    } else {
-      e.fgReason = "missing: " + miss;
-    }
-    e.fg = e.fgReason.empty();
-
     std::string luid;
     for (int i = 0; i < 8; i++) { char b[4]; snprintf(b, sizeof b, "%02x", idp.deviceLUID[i]); luid += b; }
-    if (!miss.empty()) {
-      e.sr = "none";
-      e.reason = "missing: " + miss;
-    } else if (const Trial c = runChild(a, "compat", luid); !c.ok) {
-      e.sr = "none";
-      e.reason = c.why;
+    const Entry* o = find(old, e.key, shaders);
+    if (o && !std::all_of(models.begin(), models.end(), [&](const std::string& m) {
+          return std::find(o->models.begin(), o->models.end(), m) != o->models.end(); })) o = nullptr;
+    if (o && !a.force) {
+      e = *o;
+      printf("%s: up to date (sr %s, matrix %s)\n", e.name.c_str(), e.sr.c_str(), e.matrix.empty() ? "not verified" : e.matrix.c_str());
     } else {
-      e.sr = "compat";
-      e.compatMs = c.compatMs;
-      if (!Ctx::coopMatUsable(inst, pd)) {
-        e.reason = "matrix instructions not offered";
+      changed = true;
+      printf("%s: checking\n", e.name.c_str());
+      std::string miss = Ctx::missingFeatures(pd);
+      for (const char* x : {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME})
+        if (!Ctx::hasExtension(pd, x)) miss += (miss.empty() ? "" : ", ") + std::string(x);
+      VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+      VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      f2.pNext = &f13;
+      if (miss.empty()) {
+        vkGetPhysicalDeviceFeatures2(pd, &f2);
+        if (!f13.shaderIntegerDotProduct) e.fgReason = "missing: 8-bit integer dot product";
       } else {
-        e.reason = "the matrix check did not finish";
+        e.fgReason = "missing: " + miss;
+      }
+      e.fg = e.fgReason.empty();
+      e.sr = "none";
+      if (!miss.empty()) {
+        e.reason = "missing: " + miss;
+      } else if (const Trial c = runChild(a, "compat", luid); !c.ok) {
+        e.reason = c.why;
+      } else {
+        e.sr = "compat";
+        e.compatMs = c.compatMs;
+      }
+      if (e.sr == "none" || fault() == "unsupported" || !Ctx::coopMatUsable(inst, pd)) {
+        e.matrix = "unsupported";
+      } else if (o) {
+        e.matrix = o->matrix; e.matrixReason = o->matrixReason; e.matrixMs = o->matrixMs;
+        if (!o->matrix.empty()) e.compatMs = o->compatMs;  // timed together with the matrix path
+      }
+      printf("%s: sr %s%s%s, fg %s\n", e.name.c_str(), e.sr.c_str(), e.reason.empty() ? "" : " - ", e.reason.c_str(),
+             e.fg ? "ok" : e.fgReason.c_str());
+    }
+    if (a.matrix && (isCard(p) || !cards)) {
+      const int total = cards ? cards : others;
+      if (e.matrix != "unsupported") {
+        changed = true;
+        e.matrix = "failed";
+        e.matrixReason = "the check did not finish";
         auto pending = now;
         pending.push_back(e);
         for (auto& x : old) if (!find(pending, x.key, x.shaders)) pending.push_back(x);
         writeResults(path, pending);
-        const Trial m = runChild(a, "matrix", luid);
+        // the trials' shares of the bar, by the time they take
+        auto part = [&](double from, double to, double expected) {
+          return [=](double t) { printf("PROGRESS %.3f\n", (done + from + (to - from) * std::min(t / expected, 1.0)) / total); };
+        };
+        const Trial m = runChild(a, "matrix", luid, part(0.0, 0.12, 3.0));
+        if (m.ok) { e.matrixMs = m.matrixMs; e.compatMs = m.compatMs; }
         if (!m.ok) {
-          e.reason = "matrix instructions: " + m.why;
+          e.matrix = m.wrong ? "wrong" : "failed";
+          e.matrixReason = m.why;
+        } else if (m.matrixMs > m.compatMs * kSlower) {
+          e.matrix = "slow";
+          e.matrixReason = "";
         } else {
-          e.matrixMs = m.matrixMs;
-          e.compatMs = m.compatMs;
-          const bool faster = m.matrixMs <= m.compatMs * kSlower;
-          e.sr = faster ? "matrix" : "compat";
-          e.reason = faster ? "" : "matrix instructions are slower";
+          const Trial s = runChild(a, "soak", luid, part(0.12, 1.0, kSoakS + 1.5));
+          e.matrix = s.ok ? "ok" : s.wrong ? "wrong" : "failed";
+          e.matrixReason = s.ok ? "" : s.why;
         }
       }
+      done++;
+      printf("%s: matrix %s%s%s\n", e.name.c_str(), e.matrix.c_str(), e.matrixReason.empty() ? "" : " - ", e.matrixReason.c_str());
     }
     now.push_back(e);
-    printf("%s: sr %s%s%s, fg %s\n", e.name.c_str(), e.sr.c_str(), e.reason.empty() ? "" : " - ", e.reason.c_str(),
-           e.fg ? "ok" : e.fgReason.c_str());
   }
   vkDestroyInstance(inst, nullptr);
   if (now.empty()) kvkFail("no GPU with a Vulkan driver");
@@ -415,6 +611,7 @@ int main(int argc, char** argv) {
     const std::string k = argv[i];
     auto val = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
     if (k == "--force") a.force = true;
+    else if (k == "--matrix") a.matrix = true;
     else if (k == "--out") a.out = val();
     else if (k == "--spv") a.spv = val();
     else if (k == "--model") a.models.push_back(val());

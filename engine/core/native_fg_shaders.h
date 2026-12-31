@@ -603,7 +603,9 @@ void main(uint3 wid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
   if (li == 0) {
     float2 tot = 0.0f;
     for (uint i = 0; i < waveCount; i++) tot += s_wsum[i];
-    s_d0 = tot / 4096.0f;
+    // The flow of the last frame feeds this one, so a broken value (NaN / Inf) must end here: a feature read at a NaN
+    // coordinate gives a finite texel, the test below may then keep the NaN, and it stays on screen for seconds.
+    s_d0 = any((asuint(tot) & 0x7f800000u) == 0x7f800000u) ? 0.0f : tot / 4096.0f;
   }
   GroupMemoryBarrierWithGroupSync();
 
@@ -1285,7 +1287,9 @@ void main(uint3 wid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
   float2 d = (dMul == 1.0f)
     ? gDTexIn.Load(int4((int)ox, (int)oy, (int)eye, 0))
     : gDTexIn.SampleLevel(gSampLin, float3(uv, (float)eye), 0) * dMul;
-  gDTexOut[uint3(ox, oy, eye)] = d + float2(acc[0], acc[1]);
+  float2 dNew = d + float2(acc[0], acc[1]);
+  if (any((asuint(dNew) & 0x7f800000u) == 0x7f800000u)) dNew = 0.0f;  // see kTinitHLSL
+  gDTexOut[uint3(ox, oy, eye)] = dNew;
   if (c1.w != 0) {
     gPfTexOut[uint3(ox, oy, eye)] = float4(float16_t4(acc[2], acc[3], acc[4], acc[5]));
   }
@@ -2114,7 +2118,9 @@ void main(uint3 wid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
   float2 d = (dMul == 1.0f)
     ? gDTexIn.Load(int4((int)ox, (int)oy, (int)eye, 0))
     : gDTexIn.SampleLevel(gSampLin, float3(uv, (float)eye), 0) * dMul;
-  gDTexOut[uint3(ox, oy, eye)] = d + float2(acc[0], acc[1]);
+  float2 dNew = d + float2(acc[0], acc[1]);
+  if (any((asuint(dNew) & 0x7f800000u) == 0x7f800000u)) dNew = 0.0f;  // see kTinitHLSL
+  gDTexOut[uint3(ox, oy, eye)] = dNew;
   if (c1.w != 0) {
     gPfTexOut[uint3(ox, oy, eye)] = float4(float16_t4(acc[2], acc[3], acc[4], acc[5]));
   }

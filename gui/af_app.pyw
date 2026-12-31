@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import colorsys
+import contextlib
 import ctypes
 from ctypes import wintypes
 import json
@@ -21,6 +22,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -29,6 +31,13 @@ from pathlib import Path
 
 import customtkinter as ctk
 from tkinter import messagebox
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the packaged Python does not add the script's folder
+import bug_report
+import i18n
+from i18n import N_, tr
+
+APP_VERSION = "0.1.0-pre2"  # the next release; shown in bug reports
 
 # ---------------------------------------------------------------------------
 # Paths & IPC constants (shared with the driver, driver/af_ipc.cpp)
@@ -58,7 +67,7 @@ APP_KEY = "amplified.frames.app"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 ICON_PATH = ASSETS_DIR / "af_logo.ico"
 LAUNCHER_EXE = ROOT / "AmplifiedFrames.exe"
-DRIVER_DISABLED_TEXT = "SteamVR proxy driver is currently disabled."
+DRIVER_DISABLED_TEXT = N_("SteamVR proxy driver is currently disabled.")
 VRMANIFEST_PATH = (ROOT / "appmanifest.vrmanifest") if LAUNCHER_EXE.exists() else (AF_DIR / "amplified_frames.vrmanifest")
 
 # ---------------------------------------------------------------------------
@@ -80,25 +89,83 @@ def installed_models(labels: dict[str, str], subdir: str, probe: str) -> list[st
 
 
 # ---------------------------------------------------------------------------
-# GPU check (driver/af_gpu_check.h): which SR path works on this GPU
+# GPU check (driver/af_gpu_check.h): what works on this GPU; the matrix path only when the user chooses it
 # ---------------------------------------------------------------------------
-def run_gpu_check(cfg: dict, force: bool = False) -> tuple[int, str]:
-    """Runs af_gpu_check.exe (blocking; it returns at once when the stored result still fits this GPU, graphics driver
-    and shaders). Returns (exit code, output); 0 = gpu_check.json is up to date, 3 = another check is running."""
+def gpu_check_command(cfg: dict) -> list[str]:
+    """af_gpu_check.exe with its files; [] when something is missing."""
     exe = PROXY_DRIVER_DIR / "bin" / "win64" / "af_gpu_check.exe"
     names = [str(cfg.get("sr_model", DEFAULT_SR_MODEL)), *SR_MODEL_LABELS.values()]
     models = [m for m in (ROOT / "models" / "sr" / n / "model.kvk" for n in dict.fromkeys(names)) if m.is_file()]
     if not exe.is_file() or not models:
-        return 1, "af_gpu_check.exe or the SR models are missing"
-    cmd = [str(exe), "--spv", str(exe.parent / "kern_vk_spv"), *(["--force"] if force else [])]
+        return []
+    cmd = [str(exe), "--spv", str(exe.parent / "kern_vk_spv")]
     for m in models:
         cmd += ["--model", str(m)]
+    return cmd
+
+
+GPU_CHECK_MISSING = "af_gpu_check.exe or the SR models are missing"
+
+
+def run_gpu_check(cfg: dict, force: bool = False) -> tuple[int, str]:
+    """The check at each start (blocking; it returns at once when the stored result still fits this GPU, graphics driver
+    and shaders). Returns (exit code, output); 0 = gpu_check.json is up to date, 3 = another check is running."""
+    cmd = gpu_check_command(cfg)
+    if not cmd:
+        return 1, GPU_CHECK_MISSING
+    if force:
+        cmd.append("--force")
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300,
                            creationflags=subprocess.CREATE_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, str(e)
     return p.returncode, p.stdout.decode("utf-8", errors="replace").strip()
+
+
+class MatrixCheck:
+    """Verifies the matrix path (af_gpu_check --matrix) on its own thread. progress(0..1) and done(exit code, output) are
+    called from that thread; nothing is called after cancel(), which also ends the check."""
+
+    def __init__(self, cfg: dict, progress, done):
+        self._cmd, self._progress, self._done = gpu_check_command(cfg), progress, done
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._cancelled = False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            if self._proc and self._proc.poll() is None:
+                self._proc.kill()  # its children end with it
+
+    def _run(self):
+        code, out = 1, [GPU_CHECK_MISSING]
+        end = time.time() + 60
+        while self._cmd and not self._cancelled:
+            out = []
+            try:
+                with self._lock:
+                    if self._cancelled:
+                        return
+                    self._proc = subprocess.Popen(
+                        [*self._cmd, "--matrix"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+                for line in self._proc.stdout:
+                    if line.startswith("PROGRESS "):
+                        if not self._cancelled:
+                            self._progress(float(line.split()[1]))
+                    else:
+                        out.append(line.rstrip())
+                code = self._proc.wait()
+            except (OSError, ValueError) as e:
+                code, out = 1, [str(e)]
+            if code != 3 or time.time() > end:
+                break
+            time.sleep(0.5)  # the check of the app's start is still running
+        if not self._cancelled:
+            self._done(code, "\n".join(out))
 
 
 def load_gpu_check() -> list[dict]:
@@ -109,18 +176,34 @@ def load_gpu_check() -> list[dict]:
         return []
 
 
-def describe_gpu(g: dict) -> str:
-    sr, why = g.get("sr"), str(g.get("reason", ""))
-    if sr == "matrix":
-        txt = "SR: matrix instructions"
-    elif sr == "compat":
-        txt = "SR: compatibility mode" + (f" ({why})" if why else "")
+GPU_REASONS = (  # driver/af_gpu_check.cpp; other reasons name Vulkan features and stay as they are
+    N_("no answer in time"), N_("the check did not finish"))
+MATRIX_STATES = {  # gpu_check.json "matrix"
+    "": N_("not verified"), "ok": N_("verified"), "slow": N_("not faster than compatibility mode"),
+    "wrong": N_("gave wrong results"), "failed": N_("the check failed"), "unsupported": N_("not supported")}
+
+
+def english(text: str, **values) -> str:
+    return text.format(**values) if values else text
+
+
+def describe_gpu(g: dict, tr=english) -> str:
+    """Four lines: name, SR, FG, matrix path. In English and with details for the bug report; the Options page passes i18n.tr."""
+    if g.get("sr") == "compat":
+        txt = tr("SR: available")
     else:
-        txt = f"SR: not available ({why})"
-    return f"{g.get('name', 'GPU')}\n{txt}\n" + ("FG: available" if g.get("fg") else f"FG: not available ({g.get('fg_reason', '')})")
+        txt = tr("SR: not available ({why})", why=tr(str(g.get("reason", ""))))
+    fg = tr("FG: available") if g.get("fg") else tr("FG: not available ({why})", why=g.get("fg_reason", ""))
+    state = MATRIX_STATES.get(g.get("matrix", ""), "not verified")
+    if g.get("matrix_reason") == "the check did not finish":  # cancelled, or this app was closed
+        state = "the check did not finish"
+    matrix = tr("Matrix path: {state}", state=tr(state))
+    if tr is english and g.get("matrix_reason") not in (None, "", state):
+        matrix += f" ({g['matrix_reason']})"
+    return f"{g.get('name', 'GPU')}\n{txt}\n{fg}\n{matrix}"
 
 
-SR_PATH_LABELS = {"auto": "auto", "matrix": "matrix", "compatibility": "compat"}
+SR_PATH_LABELS = {"compatibility": "compat", "matrix": "matrix"}
 SR_PATH_FROM_ID = {v: k for k, v in SR_PATH_LABELS.items()}
 
 SR_SCALE_PRESETS = ["100%", "75%", "50%", "25%"]
@@ -131,6 +214,7 @@ DEFAULT_SR_RCAS = 0.15
 OBSOLETE_CONFIG_KEYS = (
     "fg_repeat_probe", "fg_single_probe", "fg_present2_comp_sync", "fg_pose_offset_test", "fg_pose_offset_px",
     "fg_own_sync", "fg_timing_fix", "jitter_comp_mode", "jitter_mode", "fg_pacing",
+    "sr_jitter_enabled",  # 2026-12-31: always on with SR
 )
 
 
@@ -318,8 +402,9 @@ def _render_logo_png_b64(size: int, accent_hex: str, ss: int = 4) -> str:
     return base64.b64encode(png).decode("ascii")
 
 
-def font(size: int, weight: str = "normal", family: str = "Segoe UI") -> ctk.CTkFont:
-    return ctk.CTkFont(family=family, size=size, weight=weight)
+def font(size: int, weight: str = "normal", family: str = "") -> ctk.CTkFont:
+    """family "": the font of the UI's language."""
+    return ctk.CTkFont(family=family or i18n.ui_font(), size=size, weight=weight)
 
 
 class HSVColorPicker(ctk.CTkFrame):
@@ -508,12 +593,12 @@ def load_config() -> dict:
         "fg_off_dashboard": False,
         "sr_enabled": True,
         "sr_model": DEFAULT_SR_MODEL,
-        "sr_path": "auto",
+        "sr_path": "compat",
         "sr_input_scale": DEFAULT_SR_INPUT_SCALE,
         "sr_rcas": DEFAULT_SR_RCAS,
-        "sr_jitter_enabled": True,
-        "jitter_px": 1.0,  # what the GUI writes for SR + jitter on
+        "jitter_px": 1.0,  # what the GUI writes for SR on
         "ui_accent": DEFAULT_ACCENT_HEX,
+        "ui_language": "auto",  # i18n.LANGUAGES
         "autolaunch_steamvr": True,
         "exit_with_steamvr": True,
         "hud_overlay_enabled": False,
@@ -527,6 +612,11 @@ def load_config() -> dict:
             pass
     for k in OBSOLETE_CONFIG_KEYS:
         cfg.pop(k, None)
+    # no longer choices (2026-12-31): an old value could not be changed back
+    cfg["fg_backend"] = "auto"
+    if cfg.get("sr_path") != "matrix":
+        cfg["sr_path"] = "compat"  # "auto" until 2026-12-31
+    cfg["fg_off_dashboard"] = False  # the compositor's own picture, shown with the dashboard, gets no FG anyway
     return cfg
 
 
@@ -574,32 +664,35 @@ def write_vrmanifest() -> Path:
     return VRMANIFEST_PATH
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+# set up once: several threads look for processes at the same time
+_TH32 = ctypes.WinDLL("kernel32")
+_TH32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_TH32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_TH32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_TH32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_TH32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
 def _is_process_running(exe_name: str) -> bool:
     """Return True if a Windows process matching exe_name (case-insensitive) is currently running."""
     TH32CS_SNAPPROCESS = 0x00000002
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    k32 = ctypes.windll.kernel32
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-
+    k32 = _TH32
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == INVALID_HANDLE_VALUE:
         return False
@@ -661,7 +754,7 @@ def sync_steamvr_autolaunch(enable: bool) -> tuple[bool, str]:
         err = apps.setApplicationAutoLaunch(APP_KEY, bool(enable))
         if err not in (None, openvr.VRApplicationError_None):
             return False, f"setApplicationAutoLaunch err={err}"
-        return True, "Auto-launch enabled" if enable else "Auto-launch disabled"
+        return True, N_("Auto-launch enabled") if enable else N_("Auto-launch disabled")
 
     return _with_openvr(run)
 
@@ -697,7 +790,7 @@ def sync_steamvr_supersample(apply_scale: bool, scale: float, cfg: dict) -> tupl
 
 def get_driver_registration_state() -> tuple[bool, str]:
     if not OPENVR_PATHS.exists():
-        return False, "SteamVR config not found"
+        return False, N_("SteamVR config not found")
     try:
         data = json.loads(OPENVR_PATHS.read_text(encoding="utf-8"))
     except Exception as e:
@@ -705,10 +798,10 @@ def get_driver_registration_state() -> tuple[bool, str]:
     ext = data.get("external_drivers") or []
     proxy_n = norm_path_str(PROXY_DRIVER_DIR)
     if any(norm_path_str(x) == proxy_n for x in ext):
-        return True, "Driver Enabled"
+        return True, N_("Driver Enabled")
     if any(Path(x).name.lower() == PROXY_DRIVER_DIR.name for x in ext):
-        return True, "Driver Enabled (External)"
-    return False, "Driver Disabled"
+        return True, N_("Driver Enabled (External)")
+    return False, N_("Driver Disabled")
 
 
 def switch_driver_registration(enable_proxy: bool) -> tuple[bool, str]:
@@ -750,9 +843,9 @@ def auto_register_driver(cfg: dict) -> tuple[str, str]:
     if not LAUNCHER_EXE.exists() or "--autolaunched" in sys.argv or cfg.get("driver_opt_out"):
         return "unchanged", ""
     if not OPENVR_PATHS.exists():
-        return "blocked", "SteamVR was not found. Start SteamVR once, then start this app again."
+        return "blocked", N_("SteamVR was not found. Start SteamVR once, then start this app again.")
     if not REAL_VD_DRIVER_DIR.exists():
-        return "blocked", "Virtual Desktop Streamer was not found. Install it, then start this app again."
+        return "blocked", N_("Virtual Desktop Streamer was not found. Install it, then start this app again.")
     try:
         data = json.loads(OPENVR_PATHS.read_text(encoding="utf-8"))
         ours = [norm_path_str(x) for x in (data.get("external_drivers") or [])
@@ -762,7 +855,7 @@ def auto_register_driver(cfg: dict) -> tuple[str, str]:
             return "unchanged", ""
         switch_driver_registration(True)
     except Exception as e:
-        return "blocked", f"The SteamVR driver could not be enabled: {e}"
+        return "blocked", tr("The SteamVR driver could not be enabled: {e}", e=e)
     return "registered", f"Driver registered: {PROXY_DRIVER_DIR}"
 
 
@@ -1070,8 +1163,152 @@ class DashboardWatcher(threading.Thread):
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
+class SrVerifyDialog(ctk.CTkToplevel):
+    """Popup for choosing the matrix path: runs the check with a progress bar, then says what it found and switches the
+    setting only when all is well. Closing it early ends the check and changes nothing."""
+    W, H = 460, 230
+
+    def __init__(self, app: "AmplifiedFramesWindow"):
+        super().__init__(app, fg_color=PALETTE["bg_canvas"])
+        self.app = app
+        self.check: MatrixCheck | None = None
+        self._ticks = 0
+        self.title(tr("Matrix Path Check"))
+        self.resizable(False, False)
+        self.transient(app)
+        k = ctk.ScalingTracker.get_window_scaling(app)
+        x = app.winfo_rootx() + (app.winfo_width() - int(self.W * k)) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - int(self.H * k)) // 2
+        self.geometry(f"{self.W}x{self.H}+{max(x, 0)}+{max(y, 0)}")
+        if ICON_PATH.is_file():
+            self.iconbitmap(str(ICON_PATH))
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _e: self.close())
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.lbl_title = app._label(self, "", size=16, weight="bold", color="text_primary")
+        self.lbl_title.grid(row=0, column=0, sticky="w", padx=20, pady=(18, 6))
+        self.lbl_text = app._label(self, "", anchor="nw")
+        self.lbl_text.configure(justify="left", wraplength=self.W - 40)
+        self.lbl_text.grid(row=1, column=0, sticky="nw", padx=20)
+        self.row_bar = ctk.CTkFrame(self, fg_color="transparent")
+        self.row_bar.grid(row=2, column=0, sticky="ew", padx=20, pady=(4, 0))
+        self.row_bar.grid_columnconfigure(0, weight=1)
+        self.bar = ctk.CTkProgressBar(self.row_bar, height=12, corner_radius=6, fg_color=PALETTE["bg_card_hover"],
+                                      progress_color=PALETTE["accent"])
+        self.bar.grid(row=0, column=0, sticky="ew")
+        self.lbl_pct = app._label(self.row_bar, "0%", color="text_primary", anchor="e")
+        self.lbl_pct.configure(width=44)
+        self.lbl_pct.grid(row=0, column=1, padx=(8, 0))
+        self.buttons = ctk.CTkFrame(self, fg_color="transparent")
+        self.buttons.grid(row=3, column=0, sticky="e", padx=20, pady=16)
+        if _is_process_running("vrserver.exe"):
+            self._steamvr_running()
+        else:
+            self.lbl_title.configure(text=tr("Checking the matrix path..."))
+            self.lbl_text.configure(text=tr("Checking whether it works correctly on this GPU. This takes about 30 seconds. Please do not start SteamVR until it is done."))
+            self._progress(0.0)
+            self._set_buttons((tr("Cancel"), self.close))
+            q = app.msg_q
+            self.check = MatrixCheck(app.cfg, lambda p: q.put(("SR_VERIFY", self, p)),
+                                     lambda code, out: q.put(("SR_VERIFY", self, (code, out))))
+        self.after(50, self._take_focus)
+
+    def _take_focus(self):
+        try:  # not before the window is on screen
+            self.grab_set()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _set_buttons(self, *buttons):
+        """(text, command) from left to right; the last one is the main action when there are two."""
+        for w in self.buttons.winfo_children():
+            w.destroy()
+        for i, (text, command) in enumerate(buttons):
+            if i and i == len(buttons) - 1:
+                b = ctk.CTkButton(self.buttons, text=text, width=130, height=32, corner_radius=6, fg_color=PALETTE["accent"],
+                                  hover_color=PALETTE["accent_hover"], text_color=PALETTE["accent_text"], font=font(13, "bold"),
+                                  command=command)
+            else:
+                b = self.app._plain_button(self.buttons, text, command, width=110, height=32, size=13)
+            b.pack(side="left", padx=(8 if i else 0, 0))
+
+    def _progress(self, p: float):
+        self.bar.set(p)
+        self.lbl_pct.configure(text=f"{p * 100:.0f}%")
+
+    def _finish(self, title: str, text: str, *buttons):
+        self.row_bar.grid_remove()
+        self.lbl_title.configure(text=title)
+        self.lbl_text.configure(text=text)
+        self._set_buttons((tr("Close"), self.close), *buttons)
+
+    def _steamvr_running(self):
+        self._finish(tr("SteamVR is running"),
+                     tr("Please close SteamVR, then choose matrix again. While SteamVR is running, the check can miss problems."))
+
+    def on_message(self, m):
+        if isinstance(m, float):
+            self._progress(m)
+            self._ticks += 1
+            if self._ticks % 10 == 0 and _is_process_running("vrserver.exe"):  # about once a second
+                self.check.cancel()
+                self.check = None
+                self._steamvr_running()
+            return
+        self.check = None
+        code, out = m
+        for ln in out.splitlines():
+            self.app._append_log(f"[GPU check] {ln}")
+        self._show_result(load_gpu_check() if code == 0 else [], (out.splitlines() or ["no output"])[-1])
+        self.app._show_gpu_check()
+
+    def _show_result(self, gpus: list[dict], problem: str):
+        by_state = {s: [g for g in gpus if g.get("matrix", "") == s] for s in MATRIX_STATES}
+        stays = tr("Upscaling stays in compatibility mode.")
+        bad = by_state["wrong"] + by_state["failed"]
+        if by_state["ok"]:
+            self.app.var_sr_path.set("matrix")
+            self.app._on_setting_changed()
+            self._finish(tr("No problems found"),
+                         tr("Switched to the matrix path. It is used from the next start of SteamVR."))
+        elif bad or not gpus:
+            details = "\n".join(f"{g.get('name', 'GPU')}: {MATRIX_STATES[g['matrix']]} ({g.get('matrix_reason', '')})" for g in bad) or problem
+            if by_state["wrong"]:
+                title, text = tr("Problem found"), tr("The matrix path gave wrong results on this GPU.")
+            else:
+                why = tr(str(bad[0].get("matrix_reason", ""))) if bad else problem
+                title, text = tr("The check failed"), tr("The matrix path could not be checked ({why}).", why=why)
+
+            def report():
+                self.close()
+                self.app._report_matrix_problem(details)
+
+            self._finish(title, f"{text} {stays}\n\n" + tr("Please report it on GitHub, so that we can look into it. Report Bug fills in what the check found."),
+                         (tr("Report Bug"), report))
+        elif by_state["slow"]:
+            g = by_state["slow"][0]
+            self._finish(tr("Not faster on this GPU"),
+                         tr("The matrix path works, but takes {m} ms against {c} ms in compatibility mode.",
+                            m=f"{g.get('matrix_ms', 0):.2f}", c=f"{g.get('compat_ms', 0):.2f}") + " " + stays)
+        else:
+            self._finish(tr("Not supported"),
+                         tr("This GPU or its graphics driver does not support the matrix path.") + " " + stays)
+
+    def close(self):
+        if self.check:
+            self.check.cancel()
+            self.check = None
+            self.app._append_log("[GPU check] The check of the matrix path was cancelled.")
+            self.app._show_gpu_check()
+        self.app._sr_verify = None
+        self.grab_release()
+        self.destroy()
+
+
 class AmplifiedFramesWindow(ctk.CTk):
-    TABS = ("Main", "Log", "Options")
+    TABS = (N_("Main"), N_("Log"), N_("Options"))
 
     def __init__(self):
         try:
@@ -1087,10 +1324,11 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._set_window_icon()
         self.after(250, self._set_window_icon)
         self.geometry("780x390")
-        self.minsize(720, 360)
+        self.minsize(780, 390)
         self.configure(fg_color=PALETTE["bg_canvas"])
 
         self.cfg = load_config()
+        i18n.set_language(str(self.cfg.get("ui_language", "auto")))
         self.msg_q: queue.Queue = queue.Queue()
         self.stop_ev = threading.Event()
         self.conn_by_proc: dict[str, bool] = {k: False for k in PIPES}
@@ -1119,6 +1357,10 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._gpu_problem = ""        # why FG or SR cannot run on this GPU
         self._sr_unavailable = False
         self._gpu_checking = False
+        self._sr_verify: SrVerifyDialog | None = None
+        self._sr_reverify = False     # the matrix path was in use, but its check no longer fits this PC
+        self._report: bug_report.Report | None = None
+        self._report_busy = False
 
         self._build_layout()
         self._sync_ui_from_config()
@@ -1192,7 +1434,7 @@ class AmplifiedFramesWindow(ctk.CTk):
     # -----------------------------------------------------------------------
     @staticmethod
     def _label(parent, text: str, size: int = 13, weight: str = "normal", color: str = "text_secondary",
-               anchor: str = "w", family: str = "Segoe UI") -> ctk.CTkLabel:
+               anchor: str = "w", family: str = "") -> ctk.CTkLabel:
         return ctk.CTkLabel(parent, text=text, font=font(size, weight, family), text_color=PALETTE[color], anchor=anchor)
 
     @staticmethod
@@ -1204,7 +1446,7 @@ class AmplifiedFramesWindow(ctk.CTk):
             parent, values=values, variable=variable, width=width, height=30, corner_radius=6,
             fg_color=PALETTE["bg_input"], button_color=PALETTE["accent"], button_hover_color=PALETTE["accent_hover"],
             text_color=PALETTE["text_primary"], font=font(13, "bold"),
-            command=(lambda _: self._on_setting_changed()) if on_change else None,
+            command=on_change if callable(on_change) else (lambda _: self._on_setting_changed()) if on_change else None,
         )
         self._accent_menus.append(menu)
         return menu
@@ -1276,7 +1518,7 @@ class AmplifiedFramesWindow(ctk.CTk):
             title_col, text="Frames", font=font(13, "bold"),
             text_color=PALETTE["text_secondary"], anchor="w", height=16,
         ).pack(fill="x")
-        self.lbl_conn_badge = self._label(brand, "● Standby (Offline)", size=12)
+        self.lbl_conn_badge = self._label(brand, tr("● Standby (Offline)"), size=12)
         self.lbl_conn_badge.pack(fill="x", pady=(6, 0))
 
         ctk.CTkFrame(sidebar, height=1, fg_color=PALETTE["border"]).grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
@@ -1286,7 +1528,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         nav.grid_columnconfigure(0, weight=1)
         for idx, name in enumerate(self.TABS):
             btn = ctk.CTkButton(
-                nav, text=f"  {name}", width=168, height=36, corner_radius=6, anchor="w", font=font(14, "bold"),
+                nav, text=f"  {tr(name)}", width=168, height=36, corner_radius=6, anchor="w", font=font(14, "bold"),
                 fg_color="transparent", hover_color=PALETTE["bg_card_hover"], text_color=PALETTE["text_secondary"],
                 command=lambda n=name: self._select_tab(n),
             )
@@ -1298,7 +1540,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         bottom.grid_columnconfigure(0, weight=1)
         self.lbl_save_toast = self._label(bottom, "", size=12, weight="bold", color="accent_hover")
         self.lbl_save_toast.pack(fill="x", pady=(0, 6))
-        self._plain_button(bottom, "Report Bug", self._on_report_bug, width=168, height=32, size=13).pack(fill="x")
+        self._plain_button(bottom, tr("Report Bug"), self._on_report_bug, width=168, height=32, size=13).pack(fill="x")
 
         ctk.CTkFrame(self, width=1, corner_radius=0, fg_color=PALETTE["border"]).grid(row=0, column=1, sticky="ns")
 
@@ -1311,6 +1553,8 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.pages["Main"] = self._build_main_page(self.content_area)
         self.pages["Log"] = self._build_log_page(self.content_area)
         self.pages["Options"] = self._build_options_page(self.content_area)
+        self.pages["Report"] = self._build_report_page(self.content_area)
+        self.pages["ReportDone"] = self._build_report_done_page(self.content_area)
         self._select_tab("Main")
 
     def _feature_card(self, page, row: int, title: str, variable: ctk.BooleanVar):
@@ -1345,28 +1589,29 @@ class AmplifiedFramesWindow(ctk.CTk):
         )
         self.driver_banner.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         self.driver_banner.grid_columnconfigure(0, weight=1)
-        self.lbl_driver_banner = self._label(self.driver_banner, DRIVER_DISABLED_TEXT, size=12, color="danger_fg")
+        self.lbl_driver_banner = self._label(self.driver_banner, tr(DRIVER_DISABLED_TEXT), size=12, color="danger_fg")
+        self.lbl_driver_banner.configure(justify="left", wraplength=400)
         self.lbl_driver_banner.grid(row=0, column=0, padx=14, pady=8, sticky="w")
         self.btn_driver_banner = self._accent_button(
-            self.driver_banner, "Enable Driver", lambda: self._set_driver_enabled(True), width=110, height=26, size=11)
+            self.driver_banner, tr("Enable Driver"), lambda: self._set_driver_enabled(True), width=110, height=26, size=11)
         self.btn_driver_banner.grid(row=0, column=1, padx=12, pady=6)
 
         # ---- Frame Generation ----
         self.var_fg_enabled = ctk.BooleanVar(value=True)
-        controls, body = self._feature_card(page, 1, "Frame Generation", self.var_fg_enabled)
-        self._label(controls, "Rate", size=12).pack(side="left", padx=(0, 5))
+        controls, body = self._feature_card(page, 1, tr("Frame Generation"), self.var_fg_enabled)
+        self._label(controls, tr("Rate"), size=12).pack(side="left", padx=(0, 5))
         self.var_fg_mult = ctk.StringVar(value="2x")
         self._option_menu(controls, ["2x"], self.var_fg_mult, width=66, on_change=False).pack(side="left", padx=(0, 12))
-        self._label(controls, "Model", size=12).pack(side="left", padx=(0, 5))
+        self._label(controls, tr("Model"), size=12).pack(side="left", padx=(0, 5))
         self.var_fg_model = ctk.StringVar(value=FG_MODEL_FROM_ID[DEFAULT_FG_MODEL])
         self._option_menu(controls, installed_models(FG_MODEL_LABELS, "fg", "{}.json"), self.var_fg_model, width=136).pack(side="left")
-        self.lbl_fg_fps = self._metric(body, 0, "FPS (Output / Game)", "--- / ---")
-        self.lbl_fg_ms = self._metric(body, 1, "Inference Overhead", "--- ms")
+        self.lbl_fg_fps = self._metric(body, 0, tr("FPS (Output / Game)"), "--- / ---")
+        self.lbl_fg_ms = self._metric(body, 1, tr("Inference Overhead"), "--- ms")
 
         # ---- Upscaling ----
         self.var_sr_enabled = ctk.BooleanVar(value=True)
-        controls, body = self._feature_card(page, 2, "Upscaling", self.var_sr_enabled)
-        self._label(controls, "Render Scale", size=12).pack(side="left", padx=(0, 5))
+        controls, body = self._feature_card(page, 2, tr("Upscaling"), self.var_sr_enabled)
+        self._label(controls, tr("Render Scale"), size=12).pack(side="left", padx=(0, 5))
         self.var_sr_scale_label = ctk.StringVar(value=scale_label(DEFAULT_SR_INPUT_SCALE))
         self.opt_sr_scale = ctk.CTkComboBox(
             controls, values=SR_SCALE_PRESETS, variable=self.var_sr_scale_label, width=86, height=30, corner_radius=6,
@@ -1378,16 +1623,16 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.opt_sr_scale.bind("<Return>", lambda _e: self._on_render_scale_commit())
         self.opt_sr_scale.bind("<FocusOut>", lambda _e: self._on_render_scale_commit())
         self._accent_menus.append(self.opt_sr_scale)
-        self._label(controls, "Model", size=12).pack(side="left", padx=(0, 5))
+        self._label(controls, tr("Model"), size=12).pack(side="left", padx=(0, 5))
         self.var_sr_model = ctk.StringVar(value=SR_MODEL_FROM_ID[DEFAULT_SR_MODEL])
         self._option_menu(controls, installed_models(SR_MODEL_LABELS, "sr", "{}/meta.json"), self.var_sr_model, width=136).pack(side="left")
-        self.lbl_sr_res = self._metric(body, 0, "Per-Eye Resolution", "---×--- → ---×---", size=24)
-        self.lbl_sr_ms = self._metric(body, 1, "Upscale Time", "--- ms")
+        self.lbl_sr_res = self._metric(body, 0, tr("Per-Eye Resolution"), "---×--- → ---×---", size=24)
+        self.lbl_sr_ms = self._metric(body, 1, tr("Upscale Time"), "--- ms")
 
         rcas_row = ctk.CTkFrame(body, fg_color="transparent")
         rcas_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         rcas_row.grid_columnconfigure(1, weight=1)
-        self._label(rcas_row, "RCAS Sharpness", size=12).grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self._label(rcas_row, tr("RCAS Sharpness"), size=12).grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.var_sr_rcas = ctk.DoubleVar(value=DEFAULT_SR_RCAS * 100.0)
         self.sld_sr_rcas = ctk.CTkSlider(
             rcas_row, from_=0.0, to=100.0, number_of_steps=20, variable=self.var_sr_rcas,
@@ -1410,17 +1655,17 @@ class AmplifiedFramesWindow(ctk.CTk):
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         bar.grid_columnconfigure(0, weight=1)
-        self._label(bar, "Logs", size=17, weight="bold", color="text_primary").grid(row=0, column=0, sticky="w")
+        self._label(bar, tr("Logs"), size=17, weight="bold", color="text_primary").grid(row=0, column=0, sticky="w")
 
         btns = ctk.CTkFrame(bar, fg_color="transparent")
         btns.grid(row=0, column=1, sticky="e")
         self.var_autoscroll = ctk.BooleanVar(value=True)
-        self._checkbox(btns, "Auto-scroll", self.var_autoscroll).pack(side="left", padx=(0, 10))
+        self._checkbox(btns, tr("Auto-scroll"), self.var_autoscroll).pack(side="left", padx=(0, 10))
         for label, cmd in [
-            ("Snapshot", self._request_snapshot),
-            ("Load Latest", self._load_latest_log_file),
-            ("Open Folder", self._open_logs_dir),
-            ("Clear", self._clear_log),
+            (tr("Snapshot"), self._request_snapshot),
+            (tr("Load Latest"), self._load_latest_log_file),
+            (tr("Open Folder"), self._open_logs_dir),
+            (tr("Clear"), self._clear_log),
         ]:
             self._plain_button(btns, label, cmd, width=88).pack(side="left", padx=3)
 
@@ -1440,47 +1685,48 @@ class AmplifiedFramesWindow(ctk.CTk):
         )
         page.grid_columnconfigure(0, weight=1)
 
+        # ---- language (both names, so that it is found from either) ----
+        sec = self._option_card(page, "言語 / Language", row=0)
+        self.var_language = ctk.StringVar(value=i18n.LANGUAGES["auto"])
+        menu = self._option_menu(sec, list(i18n.LANGUAGES.values()), self.var_language, width=145, on_change=False)
+        menu.configure(command=lambda _: self.after(10, self._on_language_changed))  # after the menu's own work: it is rebuilt
+        menu.grid(row=0, column=1, sticky="e", padx=16, pady=(10, 8))
+
         # ---- SteamVR & driver ----
-        sec = self._option_card(page, "SteamVR & Driver Integration", row=0)
-        self.lbl_drv_state = self._label(sec, "Checking...", weight="bold")
+        sec = self._option_card(page, tr("SteamVR & Driver Integration"), row=1)
+        self.lbl_drv_state = self._label(sec, tr("Checking..."), weight="bold")
         self.lbl_drv_state.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 10))
         drv_btns = ctk.CTkFrame(sec, fg_color="transparent")
         drv_btns.grid(row=1, column=1, sticky="e", padx=16, pady=(0, 10))
-        self._accent_button(drv_btns, "Enable Driver", lambda: self._set_driver_enabled(True), width=112).pack(side="left", padx=(0, 6))
-        self._plain_button(drv_btns, "Disable", lambda: self._set_driver_enabled(False), width=84, size=13, fg="bg_input").pack(side="left")
+        self._accent_button(drv_btns, tr("Enable Driver"), lambda: self._set_driver_enabled(True), width=112).pack(side="left", padx=(0, 6))
+        self._plain_button(drv_btns, tr("Disable"), lambda: self._set_driver_enabled(False), width=84, size=13, fg="bg_input").pack(side="left")
 
         self.var_autolaunch = ctk.BooleanVar(value=True)
         self.var_exit_with_steamvr = ctk.BooleanVar(value=True)
-        self._check_row(sec, 2, "Launch automatically with SteamVR", self.var_autolaunch, self._on_autolaunch_toggled)
-        self._check_row(sec, 3, "Close automatically when SteamVR exits", self.var_exit_with_steamvr, last=True)
+        self._check_row(sec, 2, tr("Launch automatically with SteamVR"), self.var_autolaunch, self._on_autolaunch_toggled)
+        self._check_row(sec, 3, tr("Close automatically when SteamVR exits"), self.var_exit_with_steamvr, last=True)
 
         # ---- runtime ----
-        sec = self._option_card(page, "Runtime Behavior", row=1)
+        sec = self._option_card(page, tr("Runtime Behavior"), row=2)
         self.var_fg_policy = ctk.StringVar(value="aggressive")
-        self._option_row(sec, 1, "FG Policy", self._option_menu(sec, ["aggressive", "adaptive"], self.var_fg_policy, width=145))
-        self.var_fg_backend = ctk.StringVar(value="auto")
-        self._option_row(sec, 2, "FG Compute Backend", self._option_menu(sec, ["auto", "vulkan", "d3d12"], self.var_fg_backend, width=145))
-        self.var_off_dash = ctk.BooleanVar(value=False)
+        self._option_row(sec, 1, tr("FG Policy"), self._option_menu(sec, ["aggressive", "adaptive"], self.var_fg_policy, width=145))
         self.var_hud_overlay = ctk.BooleanVar(value=False)
-        self.var_sr_jitter = ctk.BooleanVar(value=True)
-        self._check_row(sec, 3, "Pause Frame Generation while SteamVR Dashboard is open", self.var_off_dash, pady_top=4)
-        self._check_row(sec, 4, "Show Performance HUD in VR (below view)", self.var_hud_overlay)
-        self._check_row(sec, 5, "Enable SR Jitter (1 px)", self.var_sr_jitter, last=True)
+        self._check_row(sec, 2, tr("Show Performance HUD in VR"), self.var_hud_overlay, last=True, pady_top=4)
 
         # ---- GPU ----
-        sec = self._option_card(page, "GPU Compatibility", row=2)
+        sec = self._option_card(page, tr("GPU Compatibility"), row=3)
         self.lbl_gpu_check = self._label(sec, "")
         self.lbl_gpu_check.configure(justify="left", wraplength=340)
         self.lbl_gpu_check.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
-        self.btn_gpu_check = self._plain_button(sec, "Check Again", lambda: self.start_gpu_check(force=True), width=112,
+        self.btn_gpu_check = self._plain_button(sec, tr("Check Again"), lambda: self.start_gpu_check(force=True), width=112,
                                                 size=13, fg="bg_input")
         self.btn_gpu_check.grid(row=1, column=1, sticky="ne", padx=16, pady=(0, 8))
-        self.var_sr_path = ctk.StringVar(value="auto")
-        self._option_row(sec, 2, "SR Compute Path (restart SteamVR to apply)",
-                         self._option_menu(sec, list(SR_PATH_LABELS), self.var_sr_path, width=145))
+        self.var_sr_path = ctk.StringVar(value="compatibility")
+        self._option_row(sec, 2, tr("SR Compute Path (restart SteamVR to apply)"),
+                         self._option_menu(sec, list(SR_PATH_LABELS), self.var_sr_path, width=145, on_change=self._on_sr_path_chosen))
 
         # ---- appearance ----
-        sec = self._option_card(page, "Appearance", row=3)
+        sec = self._option_card(page, tr("Appearance"), row=4)
         self.var_accent_hex = ctk.StringVar(value=DEFAULT_ACCENT_HEX)
         body = ctk.CTkFrame(sec, fg_color="transparent")
         body.grid(row=1, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 14))
@@ -1507,10 +1753,10 @@ class AmplifiedFramesWindow(ctk.CTk):
         )
         ent_hex.pack(side="left", padx=(0, 6))
         ent_hex.bind("<Return>", lambda _e: self._apply_accent_hex(self.var_accent_hex.get(), save=True))
-        self._accent_button(preview, "Apply", lambda: self._apply_accent_hex(self.var_accent_hex.get(), save=True),
+        self._accent_button(preview, tr("Apply"), lambda: self._apply_accent_hex(self.var_accent_hex.get(), save=True),
                             width=62, size=12).pack(side="left")
 
-        self._label(right, "Quick Presets", size=12).pack(fill="x", pady=(2, 6))
+        self._label(right, tr("Quick Presets"), size=12).pack(fill="x", pady=(2, 6))
         swatches = ctk.CTkFrame(right, fg_color="transparent")
         swatches.pack(anchor="w")
         for idx, hex_code in enumerate(PALETTE_SWATCHES):
@@ -1523,13 +1769,85 @@ class AmplifiedFramesWindow(ctk.CTk):
             self._palette_btns[hex_code.upper()] = btn
 
         # ---- GPU assignment (planned) ----
-        sec = self._option_card(page, "GPU Assignment (Planned)", row=4)
-        self._label(sec, "Offload FG / SR inference to a secondary GPU separate from the main rendering GPU.",
+        sec = self._option_card(page, tr("GPU Assignment (Planned)"), row=5)
+        self._label(sec, tr("Offload FG / SR inference to a secondary GPU separate from the main rendering GPU."),
                     size=12, color="text_muted").grid(row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 8))
-        self._option_row(sec, 2, "Inference GPU", ctk.CTkOptionMenu(
-            sec, values=["Auto (Same as Display)"], state="disabled", width=200, height=30, corner_radius=6,
+        self._option_row(sec, 2, tr("Inference GPU"), ctk.CTkOptionMenu(
+            sec, values=[tr("Auto (Same as Display)")], state="disabled", width=200, height=30, corner_radius=6,
             fg_color=PALETTE["bg_input"], button_color=PALETTE["border"], text_color=PALETTE["text_muted"], font=font(13),
         ))
+        return page
+
+    REPORT_FREQUENCIES = (N_("Select"), N_("Always"), N_("Often"), N_("Sometimes"), N_("Once"))
+    REPORT_PERIODS = (5, 15, 30, 60)  # minutes
+
+    def _textbox(self, parent, height: int, wrap: str = "word", size: int = 13, family: str = "") -> ctk.CTkTextbox:
+        return ctk.CTkTextbox(
+            parent, height=height, fg_color=PALETTE["bg_card"], border_width=1, border_color=PALETTE["border"],
+            corner_radius=6, text_color=PALETTE["text_primary"], font=font(size, family=family), wrap=wrap, undo=True,
+        )
+
+    def _build_report_page(self, parent) -> ctk.CTkFrame:
+        """What the user writes; the rest is collected by bug_report.py."""
+        page = ctk.CTkFrame(parent, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure((2, 4), weight=1)
+        self._label(page, tr("Report Bug"), size=17, weight="bold", color="text_primary").grid(row=0, column=0, sticky="w")
+        self._label(page, tr("What is wrong?")).grid(row=1, column=0, sticky="w", pady=(4, 2))
+        self.txt_report_problem = self._textbox(page, 60)
+        self.txt_report_problem.grid(row=2, column=0, sticky="nsew")
+        self._label(page, tr("When does it happen? (game, actions, settings)")).grid(
+            row=3, column=0, sticky="w", pady=(6, 2))
+        self.txt_report_condition = self._textbox(page, 60)
+        self.txt_report_condition.grid(row=4, column=0, sticky="nsew")
+        for box in (self.txt_report_problem, self.txt_report_condition):
+            box.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus(), "break")[1])
+
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.grid(row=5, column=0, sticky="ew", pady=(10, 0))
+        self.var_report_frequency = ctk.StringVar(value=tr(self.REPORT_FREQUENCIES[0]))
+        self.var_report_period = ctk.StringVar(value=tr("{n} min", n=15))
+        self._label(row, tr("Frequency")).pack(side="left", padx=(0, 6))
+        self._option_menu(row, [tr(x) for x in self.REPORT_FREQUENCIES], self.var_report_frequency, 160, on_change=False).pack(side="left")
+        self._label(row, tr("Logs: last")).pack(side="left", padx=(14, 6))
+        self._option_menu(row, [tr("{n} min", n=n) for n in self.REPORT_PERIODS], self.var_report_period, 90, on_change=False).pack(side="left")
+
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.grid(row=6, column=0, sticky="ew", pady=(10, 0))
+        row.grid_columnconfigure(0, weight=1)
+        self.lbl_report_note = self._label(row, "", size=12)
+        self.lbl_report_note.configure(justify="left", wraplength=410)
+        self.lbl_report_note.grid(row=0, column=0, sticky="w")
+        self._report_note()
+        self.btn_report_create = self._accent_button(row, tr("Create"), self._on_report_create, width=130, height=34)
+        self.btn_report_create.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        return page
+
+    def _build_report_done_page(self, parent) -> ctk.CTkFrame:
+        page = ctk.CTkFrame(parent, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(3, weight=1)
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.grid(row=0, column=0, sticky="ew")
+        bar.grid_columnconfigure(0, weight=1)
+        self._label(bar, tr("Report ready"), size=17, weight="bold", color="text_primary").grid(row=0, column=0, sticky="w")
+        self._plain_button(bar, tr("Back"), lambda: self._select_tab("Report"), width=96).grid(row=0, column=1, sticky="e")
+        self.lbl_report_steps = self._label(page, "")
+        self.lbl_report_steps.configure(justify="left", wraplength=540)
+        self.lbl_report_steps.grid(row=1, column=0, sticky="w", pady=(4, 6))
+        self.ent_report_url = ctk.CTkEntry(
+            page, height=28, corner_radius=6, fg_color=PALETTE["bg_input"], border_color=PALETTE["border"], border_width=1,
+            text_color=PALETTE["text_primary"], font=font(12, family="Consolas"),
+        )
+        self.ent_report_url.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        self.txt_report_body = self._textbox(page, 80, wrap="none", size=12, family="Consolas")
+        self.txt_report_body.grid(row=3, column=0, sticky="nsew")
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        self._accent_button(row, tr("Copy & Open GitHub"), self._on_report_open, width=260, height=34).pack(side="right")
+        self._plain_button(row, tr("Copy"), self._copy_report, width=116, height=34).pack(side="right", padx=8)
+        self.btn_report_zip = self._plain_button(row, tr("Show Log Zip"), self._show_report_zip, width=130, height=34)
+        self.btn_report_zip.pack(side="left")
         return page
 
     def _option_card(self, parent, title: str, row: int) -> ctk.CTkFrame:
@@ -1553,6 +1871,7 @@ class AmplifiedFramesWindow(ctk.CTk):
     # Navigation & settings
     # -----------------------------------------------------------------------
     def _select_tab(self, name: str):
+        self._tab = name
         for k, frame in self.pages.items():
             if k == name:
                 frame.grid(row=0, column=0, sticky="nsew")
@@ -1581,13 +1900,12 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.var_sr_rcas.set(rcas_pct)
         self.lbl_sr_rcas_val.configure(text=f"{int(rcas_pct)}%")
         self.var_fg_policy.set(str(c.get("fg_policy", "aggressive")))
-        self.var_fg_backend.set(str(c.get("fg_backend", "auto")))
-        self.var_off_dash.set(bool(c.get("fg_off_dashboard", False)))
         self.var_autolaunch.set(bool(c.get("autolaunch_steamvr", True)))
         self.var_exit_with_steamvr.set(bool(c.get("exit_with_steamvr", True)))
         self.var_hud_overlay.set(bool(c.get("hud_overlay_enabled", False)))
-        self.var_sr_jitter.set(bool(c.get("sr_jitter_enabled", True)))
-        self.var_sr_path.set(SR_PATH_FROM_ID.get(str(c.get("sr_path")), "auto"))
+        self.var_sr_path.set(SR_PATH_FROM_ID.get(str(c.get("sr_path")), "compatibility"))
+        lang = str(c.get("ui_language", "auto"))
+        self.var_language.set(i18n.LANGUAGES.get(lang, i18n.LANGUAGES["auto"]))
         self._show_gpu_check()
         raw_acc = str(c.get("ui_accent", DEFAULT_ACCENT_HEX))
         self.var_accent_hex.set(raw_acc if _hex_to_rgb(raw_acc) else DEFAULT_ACCENT_HEX)
@@ -1595,7 +1913,7 @@ class AmplifiedFramesWindow(ctk.CTk):
     def _apply_accent_hex(self, hex_str: str, save: bool = True, sync_picker: bool = True):
         if _hex_to_rgb(hex_str) is None:
             if save:
-                messagebox.showerror("Invalid Color", "Please enter a valid 6-digit hex color (e.g. #0369A1).")
+                messagebox.showerror(tr("Invalid Color"), tr("Please enter a valid 6-digit hex color (e.g. #0369A1)."))
             return
         colors = derive_accent_colors(hex_str)
         PALETTE.update(colors)
@@ -1620,7 +1938,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         if save and not self._suppress_auto_save:
             self.cfg["ui_accent"] = accent
             save_config(self.cfg)
-            self._show_save_toast(f"Accent: {accent}")
+            self._show_save_toast(tr("Accent: {accent}", accent=accent))
 
     def _on_rcas_slide(self, value: float):
         pct = int(round(float(value) / 5.0) * 5)
@@ -1632,7 +1950,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         parsed = parse_render_scale_pct(self.var_sr_scale_label.get())
         if parsed is None:
             self.var_sr_scale_label.set(scale_label(float(self.cfg.get("sr_input_scale", DEFAULT_SR_INPUT_SCALE))))
-            self._show_save_toast("Scale: 25% - 100%")
+            self._show_save_toast(tr("Scale: 25% - 100%"))
             return
         self.var_sr_scale_label.set(scale_label(parsed))
         self._on_setting_changed()
@@ -1640,8 +1958,7 @@ class AmplifiedFramesWindow(ctk.CTk):
     def _wanted_jitter_px(self) -> float:
         """1 px with SR; 0 without it, also when SR cannot run on this GPU (the jitter alone would only shimmer)."""
         c = self.cfg
-        no_sr = self._sr_unavailable and c.get("sr_path", "auto") == "auto"
-        return 1.0 if c.get("sr_enabled") and c.get("sr_jitter_enabled") and not no_sr else 0.0
+        return 1.0 if c.get("sr_enabled") and not self._sr_unavailable else 0.0
 
     def _send_to_driver(self, msg: dict):
         for t in self.pipe_threads.values():
@@ -1659,12 +1976,9 @@ class AmplifiedFramesWindow(ctk.CTk):
         c["sr_model"] = SR_MODEL_LABELS.get(self.var_sr_model.get(), DEFAULT_SR_MODEL)
         c["sr_input_scale"] = self._current_scale()
         c["sr_rcas"] = round(max(0.0, min(100.0, float(self.var_sr_rcas.get()))) / 100.0, 2)
-        c["sr_jitter_enabled"] = bool(self.var_sr_jitter.get())
-        c["sr_path"] = SR_PATH_LABELS.get(self.var_sr_path.get(), "auto")
+        c["sr_path"] = SR_PATH_LABELS.get(self.var_sr_path.get(), "compat")
         c["jitter_px"] = self._wanted_jitter_px()
         c["fg_policy"] = self.var_fg_policy.get()
-        c["fg_backend"] = self.var_fg_backend.get()
-        c["fg_off_dashboard"] = bool(self.var_off_dash.get())
         c["autolaunch_steamvr"] = bool(self.var_autolaunch.get())
         c["exit_with_steamvr"] = bool(self.var_exit_with_steamvr.get())
         c["hud_overlay_enabled"] = bool(self.var_hud_overlay.get())
@@ -1672,7 +1986,53 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._send_to_driver(c)
         self._apply_render_scale()
         self._update_telemetry()
-        self._show_save_toast("Saved & applied")
+        self._show_save_toast(tr("Saved & applied"))
+
+    def _on_language_changed(self):
+        chosen = next(k for k, v in i18n.LANGUAGES.items() if v == self.var_language.get())
+        if chosen == self.cfg.get("ui_language", "auto"):
+            return
+        self.cfg["ui_language"] = chosen
+        save_config(self.cfg)
+        self._set_language(chosen)
+        self._show_save_toast(tr("Saved & applied"))
+
+    def _set_language(self, setting: str):
+        """Builds the pages again in the new language; what the user wrote and the log stay."""
+        old = i18n.language()
+        choices = self._report_choices()
+        if i18n.set_language(setting) == old:
+            return
+        texts = {n: getattr(self, n).get("1.0", "end-1c")
+                 for n in ("txt_log", "txt_report_problem", "txt_report_condition", "txt_report_body")}
+        autoscroll, tab = self.var_autoscroll.get(), self._tab
+        self._suppress_auto_save = True
+        for child in self.winfo_children():
+            child.destroy()
+        for reg in (self.nav_buttons, self.pages, self._accent_menus, self._accent_buttons, self._accent_checks, self._palette_btns):
+            reg.clear()
+        self._build_layout()
+        self._sync_ui_from_config()
+        self._apply_accent_hex(self.var_accent_hex.get(), save=False)
+        self._clear_log()
+        self._append_log(texts["txt_log"].rstrip("\n"))
+        self.var_autoscroll.set(autoscroll)
+        self.txt_report_problem.insert("1.0", texts["txt_report_problem"])
+        self.txt_report_condition.insert("1.0", texts["txt_report_condition"])
+        self.var_report_frequency.set(tr(self.REPORT_FREQUENCIES[choices[0]]))
+        self.var_report_period.set(tr("{n} min", n=self.REPORT_PERIODS[choices[1]]))
+        if self._report:
+            self._show_report()
+            self.txt_report_body.delete("1.0", "end")
+            self.txt_report_body.insert("1.0", texts["txt_report_body"])
+        if self._gpu_checking:
+            self.btn_gpu_check.configure(state="disabled")
+        if self._report_busy:
+            self.btn_report_create.configure(state="disabled", text=tr("Collecting"))
+        self._suppress_auto_save = False
+        self._update_telemetry()
+        self._refresh_status_indicators()
+        self._select_tab(tab)
 
     def _apply_render_scale(self):
         ok, msg = sync_steamvr_supersample(True, float(self.cfg.get("sr_input_scale", DEFAULT_SR_INPUT_SCALE)), self.cfg)
@@ -1684,10 +2044,10 @@ class AmplifiedFramesWindow(ctk.CTk):
         ok, msg = sync_steamvr_autolaunch(bool(self.var_autolaunch.get()))
         if ok:
             self._append_log(f"[SteamVR] {msg}")
-            self._show_save_toast(msg)
+            self._show_save_toast(tr(msg))
         else:
             self._append_log(f"[SteamVR] Manifest updated; will sync auto-launch when SteamVR runs ({msg})")
-            self._show_save_toast("Saved (syncs on SteamVR)")
+            self._show_save_toast(tr("Saved (syncs on SteamVR)"))
 
     def _show_save_toast(self, msg: str):
         self.lbl_save_toast.configure(text=msg)
@@ -1698,7 +2058,7 @@ class AmplifiedFramesWindow(ctk.CTk):
     # -----------------------------------------------------------------------
     def _refresh_status_indicators(self):
         enabled, desc = get_driver_registration_state()
-        self.lbl_drv_state.configure(text=desc, text_color=PALETTE["accent" if enabled else "status_warn"])
+        self.lbl_drv_state.configure(text=tr(desc), text_color=PALETTE["accent" if enabled else "status_warn"])
         if self._restart_needed and not (enabled and _is_process_running("vrserver.exe")):
             self._restart_needed = False
         if enabled and not self._restart_needed and not self._gpu_problem:
@@ -1710,19 +2070,19 @@ class AmplifiedFramesWindow(ctk.CTk):
                 self.btn_driver_banner.grid_remove()
             elif enabled:
                 self.driver_banner.configure(fg_color=PALETTE["bg_card"])
-                self.lbl_driver_banner.configure(text="Driver enabled. Restart SteamVR to start using it.",
+                self.lbl_driver_banner.configure(text=tr("Driver enabled. Restart SteamVR to start using it."),
                                                  text_color=PALETTE["text_primary"])
                 self.btn_driver_banner.grid_remove()
             else:
                 self.driver_banner.configure(fg_color=PALETTE["danger_bg"])
-                self.lbl_driver_banner.configure(text=self._driver_problem or DRIVER_DISABLED_TEXT,
+                self.lbl_driver_banner.configure(text=tr(self._driver_problem or DRIVER_DISABLED_TEXT),
                                                  text_color=PALETTE["danger_fg"])
                 self.btn_driver_banner.grid()
             self.driver_banner.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         if any(self.conn_by_proc.values()):
-            self.lbl_conn_badge.configure(text="● Connected (SteamVR active)", text_color=PALETTE["accent"])
+            self.lbl_conn_badge.configure(text=tr("● Connected (SteamVR active)"), text_color=PALETTE["accent"])
         else:
-            self.lbl_conn_badge.configure(text="● Standby (Offline)", text_color=PALETTE["text_secondary"])
+            self.lbl_conn_badge.configure(text=tr("● Standby (Offline)"), text_color=PALETTE["text_secondary"])
 
     def _periodic_driver_check(self):
         self._refresh_status_indicators()
@@ -1754,6 +2114,12 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.btn_gpu_check.configure(state="normal")
         for ln in out.splitlines():
             self._append_log(f"[GPU check] {ln}")
+        if code == 0 and self.cfg.get("sr_path") == "matrix" and not any(g.get("matrix") == "ok" for g in load_gpu_check()):
+            # the graphics driver or this app was updated: the driver already runs compat, the setting follows
+            self._sr_reverify = True
+            self.var_sr_path.set("compatibility")
+            self._on_setting_changed()
+            self._append_log("[GPU check] The matrix path has to be verified again. SR runs in compatibility mode.")
         self._show_gpu_check(problem="" if code in (0, 3) else (out.splitlines() or ["no output"])[-1])
         jitter = self._wanted_jitter_px()
         if (jitter > 0) != (float(self.cfg.get("jitter_px", 0.0)) > 0):
@@ -1766,21 +2132,42 @@ class AmplifiedFramesWindow(ctk.CTk):
     def _show_gpu_check(self, problem: str = ""):
         gpus = load_gpu_check()
         if self._gpu_checking:
-            txt = "Checking this GPU..."
+            txt = tr("Checking this GPU...")
         else:
-            txt = "\n\n".join(describe_gpu(g) for g in gpus) or "Not checked yet. SR runs in compatibility mode."
+            txt = "\n\n".join(describe_gpu(g, tr) for g in gpus) or tr("Not checked yet.")
+            if self._sr_reverify:
+                txt += "\n" + tr("The graphics driver or this app was updated, so the SR Compute Path is back to compatibility. Choose matrix again to verify it.")
             if problem:
-                txt += f"\nThe check failed: {problem}"
+                txt += "\n" + tr("The check failed: {problem}", problem=problem)
         self.lbl_gpu_check.configure(text=txt)
         # the Main page's banner, only when no GPU of this PC can run it
         lines = []
         if gpus and not any(g.get("fg") for g in gpus):
-            lines.append(f"Frame Generation does not work on this GPU: {gpus[0].get('fg_reason', '')}")
-        self._sr_unavailable = bool(gpus) and not any(g.get("sr") in ("matrix", "compat") for g in gpus)
+            lines.append(tr("Frame Generation does not work on this GPU: {why}", why=gpus[0].get("fg_reason", "")))
+        self._sr_unavailable = bool(gpus) and not any(g.get("sr") == "compat" for g in gpus)
         if self._sr_unavailable:
-            lines.append(f"Upscaling does not work on this GPU: {gpus[0].get('reason', '')}")
+            lines.append(tr("Upscaling does not work on this GPU: {why}", why=tr(gpus[0].get("reason", ""))))
         self._gpu_problem = "\n".join(lines)
         self._refresh_status_indicators()
+
+    def _on_sr_path_chosen(self, choice: str):
+        """compatibility at once; matrix only after SrVerifyDialog found it to work on this GPU."""
+        self._sr_reverify = False
+        if SR_PATH_LABELS[choice] == "matrix" and self.cfg.get("sr_path") != "matrix":
+            self.var_sr_path.set("compatibility")
+            self._sr_verify = SrVerifyDialog(self)
+        else:
+            self._on_setting_changed()
+        self._show_gpu_check()
+
+    def _report_matrix_problem(self, details: str):
+        """The Report page with what the check found; the user adds the frequency and sends it."""
+        for box, text in ((self.txt_report_problem, tr("The check of the matrix path found a problem.") + "\n" + details),
+                          (self.txt_report_condition, tr("Options > SR Compute Path > matrix"))):
+            old = box.get("1.0", "end").strip()
+            if text not in old:
+                box.insert("end", ("\n\n" if old else "") + text)
+        self._on_report_bug()
 
     def _set_driver_enabled(self, enable: bool):
         try:
@@ -1791,14 +2178,91 @@ class AmplifiedFramesWindow(ctk.CTk):
             self._driver_problem = ""
             self._append_log(f"[App] Driver registration -> {desc} (Restart SteamVR to apply)")
             self._refresh_status_indicators()
-            self._show_save_toast("Restart SteamVR to apply")
+            self._show_save_toast(tr("Restart SteamVR to apply"))
         except Exception as e:
             messagebox.showerror("Amplified Frames", str(e))
 
+    # -----------------------------------------------------------------------
+    # Bug report (bug_report.py)
+    # -----------------------------------------------------------------------
     def _on_report_bug(self):
-        AF_DIR.mkdir(parents=True, exist_ok=True)
-        messagebox.showinfo("Report Bug", f"Log files and config are stored in:\n{AF_DIR}\n\nClick OK to open the folder.")
-        os.startfile(str(AF_DIR))
+        self._select_tab("Report")
+        self.txt_report_problem.focus()
+
+    def _report_note(self, problem: str = ""):
+        self.lbl_report_note.configure(
+            text=problem or tr("Hardware, versions, settings and logs are added.\nNothing is sent yet."),
+            text_color=PALETTE["danger_fg" if problem else "text_secondary"])
+
+    def _report_choices(self) -> tuple[int, int]:
+        """The rows of REPORT_FREQUENCIES and REPORT_PERIODS chosen in the menus."""
+        return ([tr(x) for x in self.REPORT_FREQUENCIES].index(self.var_report_frequency.get()),
+                [tr("{n} min", n=n) for n in self.REPORT_PERIODS].index(self.var_report_period.get()))
+
+    def _on_report_create(self):
+        problem = self.txt_report_problem.get("1.0", "end").strip()
+        condition = self.txt_report_condition.get("1.0", "end").strip()
+        freq, n_min = self._report_choices()
+        if not problem or not condition or freq == 0:
+            self._report_note(tr("Please fill in all three fields."))
+            return
+        self._report_note()
+        self._report_busy = True
+        self.btn_report_create.configure(state="disabled", text=tr("Collecting"))
+        minutes, cfg = self.REPORT_PERIODS[n_min], dict(self.cfg)
+        en = self.REPORT_FREQUENCIES[freq]
+        frequency = f"{i18n.JA[en]} / {en}"  # the report itself is in both languages, whoever writes it
+
+        def work():
+            try:
+                env = bug_report.collect_environment(
+                    APP_VERSION, PROXY_DRIVER_DIR, get_driver_registration_state()[1], OPENVR_PATHS, REAL_VD_DRIVER_DIR,
+                    [describe_gpu(g) for g in load_gpu_check()])
+                res = bug_report.build_report(problem, condition, frequency, minutes, env, cfg, AF_DIR, AF_DIR / "reports",
+                                              str(Path.home()), str(ROOT))
+            except Exception as e:  # shown on the page: a failed report must not look like a finished one
+                res = e
+            self.msg_q.put(("REPORT", "", res))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_report_done(self, res):
+        self._report_busy = False
+        self.btn_report_create.configure(state="normal", text=tr("Create"))
+        if isinstance(res, Exception):
+            self._append_log(f"[App] Report failed: {res!r}")
+            self._report_note(tr("Could not create the report: {e}", e=res))
+            return
+        self._report = res
+        self._show_report()
+        self._select_tab("ReportDone")
+
+    def _show_report(self):
+        res = self._report
+        steps = [tr("1. Check the text, then press Copy & Open GitHub."), tr("2. Paste it into the page with Ctrl+V.")]
+        if res.zip_path:
+            steps.append(tr("3. Drag the log zip into the text, then submit."))
+        self.lbl_report_steps.configure(text="\n".join(steps))
+        self.btn_report_zip.configure(state="normal" if res.zip_path else "disabled")
+        self.ent_report_url.configure(state="normal")
+        self.ent_report_url.delete(0, "end")
+        self.ent_report_url.insert(0, res.url)
+        self.ent_report_url.configure(state="readonly")
+        self.txt_report_body.delete("1.0", "end")
+        self.txt_report_body.insert("1.0", res.body)
+
+    def _copy_report(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.txt_report_body.get("1.0", "end-1c"))  # as shown: the user may have changed it
+        self.update_idletasks()
+        self._show_save_toast(tr("Copied"))
+
+    def _on_report_open(self):
+        self._copy_report()
+        os.startfile(self._report.url)
+
+    def _show_report_zip(self):
+        subprocess.Popen(f'explorer /select,"{self._report.zip_path}"')
 
     def _request_snapshot(self):
         sent = sum(1 for t in self.pipe_threads.values() if t.connected)
@@ -1868,6 +2332,11 @@ class AmplifiedFramesWindow(ctk.CTk):
                 self._apply_render_scale()
             elif kind == "GPU_CHECK":
                 self._on_gpu_check_done(*payload)
+            elif kind == "SR_VERIFY":  # tag: the dialog it belongs to; a closed one's messages are dropped
+                if self._sr_verify is tag:
+                    tag.on_message(payload)
+            elif kind == "REPORT":
+                self._on_report_done(payload)
             elif kind == "HUD_READY":
                 self._vr_hud_overlay, self._vr_hud_handle = payload if payload else (None, None)
                 self._vr_hud_visible = False
@@ -1963,6 +2432,8 @@ class AmplifiedFramesWindow(ctk.CTk):
         self.after(500, self._tick_hud_overlay)
 
     def _on_close(self):
+        if self._sr_verify:
+            self._sr_verify.close()
         if _HUD_TEX_DLL is not None:
             try:
                 _HUD_TEX_DLL.af_hud_shutdown()
@@ -2001,11 +2472,18 @@ def _save_hwnd_png(hwnd: int, path: Path):
 
     raw = buf.raw
     stride = w * 4
+    # the window rectangle includes Windows' invisible resize border, black in the picture
+    vis = wintypes.RECT()
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(vis), ctypes.sizeof(vis)) == 0:  # EXTENDED_FRAME_BOUNDS
+        x0, y0 = max(0, vis.left - rect.left), max(0, vis.top - rect.top)
+        w, h = min(w - x0, vis.right - vis.left), min(h - y0, vis.bottom - vis.top)
+    else:
+        x0 = y0 = 0
     alpha_row = b"\xff" * w
     rows = []
     for y in range(h):
-        row = raw[y * stride: (y + 1) * stride]
-        rgba = bytearray(stride)
+        row = raw[(y0 + y) * stride + x0 * 4:][:w * 4]
+        rgba = bytearray(w * 4)
         rgba[0::4] = row[2::4]
         rgba[1::4] = row[1::4]
         rgba[2::4] = row[0::4]
@@ -2031,31 +2509,191 @@ def _pump(app: ctk.CTk, wait: float = 0.15):
     app.update()
 
 
-def run_screenshots(out_dir: Path) -> int:
-    app = AmplifiedFramesWindow()
-    _pump(app, 0.25)
-    hwnd = ctypes.windll.user32.GetParent(app.winfo_id())
-    for tab in app.TABS:
-        app._select_tab(tab)
-        _pump(app)
-        _save_hwnd_png(hwnd, out_dir / f"{tab.lower()}.png")
-    app._select_tab("Options")
-    app.pages["Options"]._parent_canvas.yview_moveto(0.7)
+def _run_report(app: AmplifiedFramesWindow):
+    """Create, as the button does, until the finished page is up."""
+    app._on_report_create()
+    end = time.time() + 20
+    while not app.pages["ReportDone"].winfo_ismapped():
+        if time.time() > end:
+            raise RuntimeError("no report: " + app.lbl_report_note.cget("text"))
+        _pump(app, 0.05)
     _pump(app)
-    _save_hwnd_png(hwnd, out_dir / "options_bottom.png")
-    app._on_close()
+
+
+@contextlib.contextmanager
+def _own_folder():
+    """The checks use an empty data folder: default settings, and nothing is written to the user's."""
+    global AF_DIR, CONFIG_PATH, GPU_CHECK_PATH
+    real = AF_DIR, CONFIG_PATH, GPU_CHECK_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        AF_DIR, CONFIG_PATH, GPU_CHECK_PATH = Path(tmp), Path(tmp) / "config.json", Path(tmp) / "gpu_check.json"
+        try:
+            yield Path(tmp)
+        finally:
+            AF_DIR, CONFIG_PATH, GPU_CHECK_PATH = real
+
+
+@contextlib.contextmanager
+def _sample_matrix_checks(app: AmplifiedFramesWindow):
+    """Yields play(state, reason): the popup as after such a check, without running one; state None leaves it running."""
+    global MatrixCheck, _is_process_running
+    real = MatrixCheck, _is_process_running
+
+    class Sample:
+        def __init__(self, cfg, progress, done):
+            self.progress, self.done, self.cancelled = progress, done, False
+
+        def cancel(self):
+            self.cancelled = True
+
+    def store(state: str, reason: str = ""):
+        GPU_CHECK_PATH.write_text(json.dumps({"gpus": [{
+            "name": "Sample GPU", "sr": "compat", "reason": "", "matrix": state, "matrix_reason": reason, "matrix_ms": 0.71,
+            "compat_ms": 0.65, "fg": True, "fg_reason": ""}]}), encoding="utf-8")
+
+    def play(state: str | None, reason: str = "") -> SrVerifyDialog:
+        app._on_sr_path_chosen("matrix")
+        dlg = app._sr_verify
+        dlg.on_message(0.42)
+        if state is not None:
+            store(state, reason)
+            dlg.on_message((0, "Sample GPU: matrix " + state))
+        _pump(app, 0.1)
+        return dlg
+
+    MatrixCheck, _is_process_running = Sample, lambda name: False
+    play.store = store
+    try:
+        yield play
+    finally:
+        MatrixCheck, _is_process_running = real
+
+
+SAMPLE_WRONG = "1286400 of 5529600 values wrong in frame 344, after 3.8 s"
+
+
+# RX 7800 XT at 2688 x 2688 per eye, Render Scale 100%: VRChat (driver log of 2026-12-30), fg_ms from af_interop_test --fgsrlive
+SAMPLE_STATS = {"comp_kind": 1, "out_present_fps": 90.0, "present_fps": 45.0, "rec_w": 2688, "rec_h": 2688, "w": 2688, "h": 2688,
+                "fg_ms": 2.04, "sr_ms": 2.70}
+
+
+def run_screenshots(out_dir: Path) -> int:
+    """<out_dir>/<language>/*.png of every page; main.png shows SAMPLE_STATS as if SteamVR were running."""
+    with _own_folder():
+        app = AmplifiedFramesWindow()
+        _pump(app, 0.25)
+        hwnd = ctypes.windll.user32.GetParent(app.winfo_id())
+        for lang in ("en", "ja"):
+            out = out_dir / lang
+            app._set_language(lang)
+            app.conn_by_proc["vrserver"], app.stats_by_proc["vrserver"] = True, SAMPLE_STATS
+            app._update_telemetry()
+            app._refresh_status_indicators()
+            app.driver_banner.grid_forget()
+            for tab in app.TABS:
+                app._select_tab(tab)
+                _pump(app)
+                _save_hwnd_png(hwnd, out / f"{tab.lower()}.png")
+            app._select_tab("Options")
+            with _sample_matrix_checks(app) as play:
+                play.store("")
+                app._show_gpu_check()
+                for i, y in ((1, 0.0), (2, 0.33), (3, 0.66), (4, 1.0)):
+                    app.pages["Options"]._parent_canvas.yview_moveto(y)
+                    _pump(app)
+                    if i > 1:
+                        _save_hwnd_png(hwnd, out / f"options_{i}.png")
+                for state, reason in ((None, ""), ("ok", ""), ("wrong", SAMPLE_WRONG), ("failed", "no answer in time"), ("slow", ""),
+                                      ("unsupported", "")):
+                    app.cfg["sr_path"] = "compat"
+                    dlg = play(state, reason)
+                    _pump(app, 0.3)
+                    _save_hwnd_png(ctypes.windll.user32.GetParent(dlg.winfo_id()), out / f"matrix_{state or 'running'}.png")
+                    dlg.close()
+                app.cfg["sr_path"] = "compat"
+                app._sync_ui_from_config()
+            app._select_tab("Report")
+            for box, text in ((app.txt_report_problem, "SR を有効にすると、ときどき市松模様の黒い四角が出る。"),
+                              (app.txt_report_condition, "VRChat、SR 100%、FG 2x")):
+                box.delete("1.0", "end")
+                box.insert("1.0", text)
+            app.var_report_frequency.set(tr(app.REPORT_FREQUENCIES[3]))
+            _pump(app)
+            _save_hwnd_png(hwnd, out / "report.png")
+            _run_report(app)
+            _save_hwnd_png(hwnd, out / "report_done.png")
+        app._on_close()
     print(f"SCREENSHOTS OK: {out_dir}")
     return 0
 
 
 def run_selftest() -> int:
-    app = AmplifiedFramesWindow()
-    app.update()
-    for tab in ("Log", "Options", "Main"):
-        app._select_tab(tab)
+    i18n.check(Path(__file__))
+    with _own_folder() as tmp:
+        app = AmplifiedFramesWindow()
+        app._set_language("en")
         app.update()
-    app._on_close()
-    print("SELFTEST OK: AmplifiedFramesWindow initialized and switched all tabs.")
+        for tab in ("Log", "Options", "Main"):
+            app._select_tab(tab)
+            app.update()
+        def saved(key: str):
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))[key]
+
+        # the matrix path: only a check that found no problem switches the setting
+        assert app.cfg["sr_path"] == "compat"
+        app._on_setting_changed()
+        with _sample_matrix_checks(app) as play:
+            for state in ("wrong", "failed", "slow", "unsupported"):
+                dlg = play(state, SAMPLE_WRONG)
+                assert saved("sr_path") == "compat" and app.var_sr_path.get() == "compatibility" and dlg.winfo_ismapped()
+                assert not dlg.row_bar.winfo_ismapped() and len(dlg.buttons.winfo_children()) == (2 if state in ("wrong", "failed") else 1)
+                if state == "wrong":
+                    dlg.buttons.winfo_children()[1].invoke()
+                    app.update()
+                    assert app.pages["Report"].winfo_ismapped() and SAMPLE_WRONG in app.txt_report_problem.get("1.0", "end")
+                    app.txt_report_problem.delete("1.0", "end")
+                    app.txt_report_condition.delete("1.0", "end")
+                else:
+                    dlg.close()
+                assert app._sr_verify is None
+            dlg = play(None)
+            check = dlg.check
+            dlg.close()
+            app.msg_q.put(("SR_VERIFY", dlg, (0, "late")))  # a closed popup's result changes nothing
+            play.store("ok")
+            app._poll_queue()
+            assert check.cancelled and saved("sr_path") == "compat"
+            play("ok").close()
+            assert saved("sr_path") == "matrix" and app.var_sr_path.get() == "matrix"
+            app._on_gpu_check_done(0, "up to date")
+            assert saved("sr_path") == "matrix"
+            play.store("")  # another graphics driver
+            app._on_gpu_check_done(0, "checking")
+            assert saved("sr_path") == "compat" and "updated" in app.lbl_gpu_check.cget("text")
+        bug_report.selftest(tmp)  # leaves the synthetic logs
+        app._on_report_bug()
+        app._on_report_create()
+        assert not app.pages["ReportDone"].winfo_ismapped() and "Please" in app.lbl_report_note.cget("text")
+        app.txt_report_problem.insert("1.0", "p")
+        app.txt_report_condition.insert("1.0", "c")
+        app.var_report_frequency.set(tr(app.REPORT_FREQUENCIES[1]))
+        # the language changes under a half-written report, by the menu
+        app._append_log("a line")
+        app.var_language.set(i18n.LANGUAGES["ja"])
+        app._on_language_changed()
+        app.update()
+        assert json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["ui_language"] == "ja" and i18n.language() == "ja"
+        assert app.pages["Report"].winfo_ismapped() and "a line" in app.txt_log.get("1.0", "end")
+        assert app.txt_report_problem.get("1.0", "end-1c") == "p" and app.var_report_frequency.get() == "毎回"
+        _run_report(app)
+        body = app.txt_report_body.get("1.0", "end-1c")
+        assert body == app._report.body and app._report.zip_path.is_file() and "毎回 / Always" in body
+        app.txt_report_body.insert("1.0", "edited ")
+        app._set_language("en")
+        app.update()
+        assert app.pages["ReportDone"].winfo_ismapped() and app.txt_report_body.get("1.0", "end-1c") == "edited " + body
+        app._on_close()
+    print("SELFTEST OK: every tab in both languages, bug report built.")
     return 0
 
 

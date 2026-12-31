@@ -192,6 +192,8 @@ class D3D12Stage {
   HANDLE fenceHandle_ = nullptr;
   // 12/20: secondary shared fence ordering D3D12 FG (mid write) -> Vulkan SR (mid read)
   ComPtr<ID3D12Fence> vkFgFence_;
+  ComPtr<ID3D12Fence> idleFence_;  // waitIdle's own
+  uint64_t idleValue_ = 0;
   HANDLE vkFgFenceHandle_ = nullptr;
   uint64_t vkFgVal_ = 0;
   HANDLE ev_ = nullptr;
@@ -212,7 +214,7 @@ class D3D12Stage {
   bool fgIsVk_ = false;
   bool fgForceD3d12_ = false;
   std::string fgBackend_;
-  std::string srPath_ = "auto";
+  std::string srPath_ = "compat";
   int vkQueueMode_ = 0;  // 0 async compute (default), 1 graphics+compute, -1 env
   std::string fgCap_;            // capDir of the engine loaded (or loading)
   std::string fgPendCap_;        // a different capDir asked for, and for how many calls in a row

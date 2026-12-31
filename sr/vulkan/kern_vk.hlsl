@@ -1501,13 +1501,19 @@ half4 filterAt(uint ox, uint oy, uint c0) {
   // the parameters at the unjittered position (disp_unet._params_at_out has no jitter, 12/20) via hardware bilinear
   float2 puv = float2((float(ox) + 0.5) * p.sx * cs / float(p.fw),
                       (float(oy) + 0.5) * p.sy * cs / float(p.fh));
-  half4 P0 = half4(prmR.SampleLevel(linSamp, float3(puv, 0.0), 0));
-  half4 P1 = half4(prmR.SampleLevel(linSamp, float3(puv, 1.0), 0));
+  float4 r0p = prmR.SampleLevel(linSamp, float3(puv, 0.0), 0), r1p = prmR.SampleLevel(linSamp, float3(puv, 1.0), 0);
+  float4 r2p = 0.0;
+  if (MFSR_K > 0) r2p = prmR.SampleLevel(linSamp, float3(puv, 2.0), 0);
+  // 2026-12-31: a cell that is not a number (NaN / Inf) would come out as a black square two cells wide (a user's
+  // picture on NVIDIA): such pixels get the neutral parameters, a plain bilinear one. The exponent bits, not isnan():
+  // a driver may assume there are no NaNs.
+  if ((asuint(dot(r0p + r1p + r2p, float4(1.0, 1.0, 1.0, 1.0))) & 0x7f800000u) == 0x7f800000u) r0p = r1p = r2p = 0.0;
+  half4 P0 = half4(r0p), P1 = half4(r1p);
   // MFSR: read P2 and stash sigmoid(w_0..3) in gY[c0] (unused until after filterAt finishes) to keep VGPR <= 48.
   float mfsrNegK = 0.0;
   half mfsrW4 = 0.0h;
   if (MFSR_K > 0) {
-    half4 P2s = half4(prmR.SampleLevel(linSamp, float3(puv, 2.0), 0));
+    half4 P2s = half4(r2p);
     float4 ws = float4(P1.z, P1.w, P2s.x, P2s.y);
     float wsc = float(MFSR_K == 5 ? P2s.w : (MFSR_K == 4 ? P2s.z : (MFSR_K == 3 ? P2s.y : (MFSR_K == 2 ? P2s.x : P1.w))));
     float sc = 0.02 + 0.28 * sig(wsc);
