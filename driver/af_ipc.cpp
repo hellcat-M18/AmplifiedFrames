@@ -1,6 +1,7 @@
 #include "af_ipc.h"
 
 #include "../engine/core/json.h"
+#include "../engine/core/paths.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -76,7 +77,7 @@ void IpcHub::start() {
 
   appDataDir_ = getLocalAppDataDir();
   std::error_code ec;
-  std::filesystem::create_directories(appDataDir_, ec);
+  std::filesystem::create_directories(pathOf(appDataDir_), ec);
 
   procTag_ = getProcessStem();
   DWORD pid = GetCurrentProcessId();
@@ -85,7 +86,7 @@ void IpcHub::start() {
   std::string logPath = appDataDir_ + "\\driver_" + procTag_ + "_" + std::to_string(pid) + ".log";
   {
     std::lock_guard<std::mutex> lk(logMu_);
-    logFile_ = _fsopen(logPath.c_str(), "w", _SH_DENYNO);
+    logFile_ = _wfsopen(pathOf(logPath).c_str(), L"w", _SH_DENYNO);
   }
 
   reloadConfigFromDisk();
@@ -158,7 +159,7 @@ DriverConfig IpcHub::config() {
 
 void IpcHub::reloadConfigFromDisk() {
   std::string cfgPath = appDataDir_ + "\\config.json";
-  std::ifstream f(cfgPath, std::ios::binary);
+  std::ifstream f(pathOf(cfgPath), std::ios::binary);
   if (!f) return;
   try {
     std::stringstream ss;

@@ -569,6 +569,13 @@ int main(int argc, char** argv) {
     fprintf(stderr, "af_pose_trace_test <dir> [--sec 12] [--fg] [--sr] [--good] [--off] [--opens N]\n");
     return 2;
   }
+  if (std::string(argv[1]) == "--paths") {  // the real start: settings and log in %LOCALAPPDATA% (tools/test_folder_names.py)
+    auto& hub = af::IpcHub::instance();
+    hub.start();
+    printf("sr_rcas %.2f\n", hub.config().srRcas);
+    hub.stop();
+    return 0;
+  }
   double sec = 12.0;
   int opens = 1;
   bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false;

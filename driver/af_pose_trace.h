@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "af_ipc.h"
+#include "../engine/core/paths.h"
 
 namespace af {
 
@@ -169,7 +170,7 @@ class PoseTrace {
     for (auto& s : slot_) s.seq = 0;  // their records leave with the ring
     writer_ = std::thread([this, ring = std::move(ring_), h, first, last, dir, path = dir + name]() mutable {
       std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
+      std::filesystem::create_directories(pathOf(dir), ec);
       uint32_t run = 0, longest = 0;
       bool dropped = false;
       for (uint64_t q = first; q <= last; q++) {
@@ -187,12 +188,12 @@ class PoseTrace {
           IpcHub::instance().log("pose_trace: not written, %u recordings with late frames are kept already", kMaxFiles);
           return;
         }
-        std::filesystem::remove(old->path, ec);
+        std::filesystem::remove(pathOf(old->path), ec);
         saved_.erase(old);
       }
       for (uint64_t q = first; q <= last; q++) h.count += ring[q % kFrames].seq == q;
       FILE* f = nullptr;
-      bool ok = fopen_s(&f, path.c_str(), "wb") == 0 && f;
+      bool ok = _wfopen_s(&f, pathOf(path).c_str(), L"wb") == 0 && f;
       if (ok) {
         ok = fwrite(&h, sizeof h, 1, f) == 1;
         for (uint64_t q = first; ok && q <= last; q++) {

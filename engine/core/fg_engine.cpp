@@ -9,14 +9,14 @@
 namespace af {
 
 std::string readText(const std::string& p) {
-  std::ifstream f(p, std::ios::binary);
+  std::ifstream f(pathOf(p), std::ios::binary);
   if (!f) throw std::runtime_error("cannot read " + p);
   std::stringstream s;
   s << f.rdbuf();
   return s.str();
 }
 std::vector<uint8_t> readBin(const std::string& p) {
-  std::ifstream f(p, std::ios::binary);
+  std::ifstream f(pathOf(p), std::ios::binary);
   if (!f) throw std::runtime_error("cannot read " + p);
   return {std::istreambuf_iterator<char>(f), {}};
 }

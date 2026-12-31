@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "json.h"
+#include "paths.h"
 
 namespace af::gpucheck {
 
@@ -55,7 +56,7 @@ inline std::string deviceKey(VkPhysicalDevice pd) {
 inline std::string shaderHash(const std::string& spvDir) {
   uint64_t h = fnv("", 0);
   for (const char* n : {"load", "entryCM", "botCM", "headCM", "entryH", "botH", "headH", "filterRcas"}) {
-    std::ifstream f(spvDir + "/f16/" + n + ".spv", std::ios::binary);
+    std::ifstream f(af::pathOf(spvDir + "/f16/" + n + ".spv"), std::ios::binary);
     if (!f) return "";
     const std::string s((std::istreambuf_iterator<char>(f)), {});
     h = fnv(s.data(), s.size(), h);
@@ -65,7 +66,7 @@ inline std::string shaderHash(const std::string& spvDir) {
 
 /** A model's header (it sets the shaders' specialization constants); "" when unreadable. */
 inline std::string modelHash(const std::string& kvk) {
-  std::ifstream f(kvk, std::ios::binary);
+  std::ifstream f(af::pathOf(kvk), std::ios::binary);
   char b[80] = {};
   if (!f.read(b, sizeof b)) return "";
   return hex64(fnv(b, sizeof b));

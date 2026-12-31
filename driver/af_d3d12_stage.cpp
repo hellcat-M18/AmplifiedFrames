@@ -5,6 +5,7 @@
 #include "native_sr_engine.h"
 #include "native_sr_unet_engine.h"
 #include "native_disp_unet_engine.h"
+#include "paths.h"
 
 #include <d3dcompiler.h>
 #include <cstdarg>
@@ -450,7 +451,7 @@ std::shared_ptr<D3D12Stage::Target> D3D12Stage::open(HANDLE ring[2][2], HANDLE o
 namespace {
 
 bool fileExists(const std::string& p) {
-  return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+  return GetFileAttributesW(pathOf(p).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 std::string parentDir(const std::string& p) {
@@ -915,7 +916,7 @@ void D3D12Stage::startSr(const std::string& srDir) {
     try {
       std::string resolved;
       resolveSrDir(srDir, resolved);
-      std::ifstream mf(resolved + "\\meta.json", std::ios::binary);
+      std::ifstream mf(pathOf(resolved + "\\meta.json"), std::ios::binary);
       std::string mtxt((std::istreambuf_iterator<char>(mf)), {});
       const std::string arch = mtxt.empty() ? std::string{} : Json::parse(mtxt)["arch"].str();
       const bool isUnet = arch == "rec_unet";

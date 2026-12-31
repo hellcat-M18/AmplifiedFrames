@@ -1,6 +1,7 @@
 #include "native_disp_unet_engine.h"
 
 #include "json.h"
+#include "paths.h"
 #include "native_disp_unet_shaders.h"
 
 #include <algorithm>
@@ -19,7 +20,7 @@ namespace {
 
 std::vector<uint8_t> readBin(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
-  if (!f) throw std::runtime_error("NativeDispUnetEngine: cannot open " + p.string());
+  if (!f) throw std::runtime_error("NativeDispUnetEngine: cannot open " + utf8Of(p.native()));
   return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
 }
 
@@ -52,7 +53,7 @@ bool linearFormat(DXGI_FORMAT f) {
 }  // namespace
 
 void NativeDispUnetEngine::load() {
-  fs::path dir(cfg.modelDir);
+  const fs::path dir = pathOf(cfg.modelDir);
   {
     auto b = readBin(dir / "meta.json");
     metaText.assign(b.begin(), b.end());

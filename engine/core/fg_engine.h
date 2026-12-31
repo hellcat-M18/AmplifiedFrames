@@ -18,6 +18,7 @@
 #pragma once
 #include "common.h"
 #include "json.h"
+#include "paths.h"
 
 #include <map>
 #include <memory>

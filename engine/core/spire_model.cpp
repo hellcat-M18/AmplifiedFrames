@@ -1,6 +1,7 @@
 #include "spire_model.h"
 
 #include "json.h"
+#include "paths.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +14,7 @@ namespace af {
 namespace {
 
 std::string readTextFile(const std::string& p) {
-  std::ifstream f(p, std::ios::binary);
+  std::ifstream f(pathOf(p), std::ios::binary);
   if (!f) throw std::runtime_error("spire_model: cannot read " + p);
   std::stringstream s;
   s << f.rdbuf();
@@ -21,7 +22,7 @@ std::string readTextFile(const std::string& p) {
 }
 
 std::vector<float> readFloatBin(const std::string& p) {
-  std::ifstream f(p, std::ios::binary);
+  std::ifstream f(pathOf(p), std::ios::binary);
   if (!f) throw std::runtime_error("spire_model: cannot read " + p);
   f.seekg(0, std::ios::end);
   std::streamoff sz = f.tellg();
@@ -100,7 +101,7 @@ ConvLayerSpec parseConv(const Json& op, const std::vector<float>& bin) {
 }
 
 bool fileExists(const std::string& p) {
-  std::ifstream f(p, std::ios::binary);
+  std::ifstream f(pathOf(p), std::ios::binary);
   return (bool)f;
 }
 

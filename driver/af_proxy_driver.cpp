@@ -7,6 +7,7 @@
 #include "af_ipc.h"
 #include "af_pose_trace.h"
 #include "af_queue_drain.h"
+#include "paths.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,15 @@ namespace {
 
 using namespace vr;
 
+/** This DLL's own file (UTF-8). */
+std::string dllPath() {
+  HMODULE self = nullptr;
+  GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&dllPath, &self);
+  wchar_t p[MAX_PATH] = {};
+  GetModuleFileNameW(self, p, MAX_PATH);
+  return af::utf8Of(p);
+}
+
 // fg: the capture the FG engine loads. Default root: <repo>/models/captures, the driver DLL being
 // <repo>/dist/driver_amplified_frames/bin/win64/driver_amplified_frames.dll. Only its name is used now (the native
 // engine runs any size that is a multiple of 64): <fgModel>_<W>x<H>. The network size is net_size when set, else
@@ -39,12 +49,7 @@ std::string fgCaptureDir(const af::DriverConfig& cfg, uint32_t w, uint32_t h) {
   const uint32_t nh = cfg.netSize > 0 ? (uint32_t)cfg.netSize : half64(h);
   std::string root = cfg.captureDir;
   if (root.empty()) {
-    HMODULE self = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCSTR)&fgCaptureDir, &self);
-    char p[MAX_PATH] = {};
-    GetModuleFileNameA(self, p, MAX_PATH);
-    root = p;
+    root = dllPath();
     for (int i = 0; i < 5; i++) root = root.substr(0, root.find_last_of("\\/"));  // dll, win64, bin, driver_..., dist
     root += "\\models\\captures";
   }
@@ -1674,6 +1679,7 @@ class AmplifiedFramesServerProvider : public IServerTrackedDeviceProvider {
   EVRInitError Init(IVRDriverContext* pDriverContext) override {
     af::IpcHub::instance().start();
     af::IpcHub::instance().log("AmplifiedFramesServerProvider::Init()");
+    af::IpcHub::instance().log("driver: %s", dllPath().c_str());
     // our own driver context (the real HMD driver keeps its own): for VRSettings and this driver's event queue
     VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
     installTrackedDeviceAddedHook(pDriverContext);

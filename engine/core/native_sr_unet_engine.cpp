@@ -1,6 +1,7 @@
 #include "native_sr_unet_engine.h"
 
 #include "json.h"
+#include "paths.h"
 #include "native_sr_unet_shaders.h"
 
 #include <algorithm>
@@ -31,7 +32,7 @@ uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 std::vector<uint8_t> readBinFile(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
-  if (!f) throw std::runtime_error("NativeSrUnetEngine: cannot open " + p.string());
+  if (!f) throw std::runtime_error("NativeSrUnetEngine: cannot open " + utf8Of(p.native()));
   return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
 }
 
@@ -68,7 +69,7 @@ void writeMotionRows(uint8_t* dst, const float m[2][9]) {
 }  // namespace
 
 void NativeSrUnetEngine::load() {
-  fs::path dir(cfg.modelDir);
+  const fs::path dir = pathOf(cfg.modelDir);
   auto meta = Json::parse(readTextFile(dir / "meta.json"));
   if (meta["arch"].str() != "rec_unet") throw std::runtime_error("NativeSrUnetEngine: expected arch rec_unet");
   if (meta["mode"].str() != "taa") throw std::runtime_error("NativeSrUnetEngine: only mode taa is supported");

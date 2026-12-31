@@ -2,6 +2,7 @@
 // Vulkan SPIRE 1.3-1.6 frame-interpolation engine (2026-12-20):
 // Port of engine/core/NativeFgEngine using SPIR-V generated directly from engine/core/native_fg_shaders.h
 // (fg/vulkan/gen_fg_vk_spv.py), reusing engine/core/spire_model.{h,cpp} and OpSDot (SPV_KHR_integer_dot_product).
+#include "../../engine/core/paths.h"
 #include "../../engine/core/spire_model.h"
 
 #ifdef _WIN32
@@ -48,7 +49,7 @@ inline uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1);
 inline int roundTo64(int v) { return std::max(64, ((v + 32) / 64) * 64); }
 
 inline std::vector<char> readFile(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f(pathOf(path), std::ios::binary);
   if (!f) fail("cannot read %s", path.c_str());
   return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }

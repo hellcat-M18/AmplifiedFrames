@@ -16,6 +16,8 @@
 #endif
 #include <vulkan/vulkan.h>
 
+#include "../../engine/core/paths.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -42,7 +44,7 @@
 #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) kvkFail("%s:%d %s -> %d", __FILE__, __LINE__, #x, (int)r_); } while (0)
 
 static std::vector<char> readFile(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f(af::pathOf(path), std::ios::binary);
   if (!f) kvkFail("cannot read %s", path.c_str());
   return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
@@ -647,7 +649,7 @@ struct Shared {
     if (botMode == 2 && !m.q8) kvkFail("int8 needs a qat8 model");
     if ((botMode == 1 || botMode == 2) && !c->useCoopMat) kvkFail("cooperative matrices are off or not usable on this device");
     std::string fdir = spvDir + "/f" + std::to_string(m.f4);
-    if (std::ifstream(fdir + "/load.spv")) spvDir = fdir;
+    if (std::ifstream(af::pathOf(fdir + "/load.spv"))) spvDir = fdir;
     // Ensure head bias has padding to 16-channel blocks for headCM
     int nHeadBlk = (m.sub * m.sub + 1) / 2;
     size_t headBPad = (size_t)nHeadBlk * 16;

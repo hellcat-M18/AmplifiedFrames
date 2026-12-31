@@ -291,7 +291,7 @@ std::string soak(Ctx& c, const std::string& model, const std::string& spv, std::
 /** Writes "ok|wrong|error \n text \n matrix ms \n compat ms" to a.result; the child's exit code tells a crash. */
 int child(const Args& a) {
   auto finish = [&](const char* what, const std::string& text, double m = 0, double p = 0) {
-    std::ofstream f(a.result, std::ios::binary);
+    std::ofstream f(af::pathOf(a.result), std::ios::binary);
     f << what << "\n" << text << "\n" << m << "\n" << p << "\n";
     f.close();
     return 0;
@@ -373,21 +373,22 @@ struct Trial { bool ok = false, wrong = false; std::string why; double matrixMs 
 /** progress: called with the seconds so far, about ten times a second. */
 Trial runChild(const Args& a, const char* what, const std::string& luid, const std::function<void(double)>& progress = {}) {
   Trial t;
-  char exe[MAX_PATH] = {}, tmpDir[MAX_PATH] = {};
-  GetModuleFileNameA(nullptr, exe, MAX_PATH);
-  GetTempPathA(MAX_PATH, tmpDir);
-  const std::string res = std::string(tmpDir) + "af_gpu_check_" + std::to_string(GetCurrentProcessId()) + "_" + what + ".txt";
-  DeleteFileA(res.c_str());
-  std::string cmd = std::string("\"") + exe + "\" --child " + what + " --luid " + luid + " --result \"" + res + "\" --spv \"" + a.spv + "\"";
+  wchar_t exe[MAX_PATH] = {}, tmpDir[MAX_PATH] = {};
+  GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  GetTempPathW(MAX_PATH, tmpDir);
+  const std::string res = af::utf8Of(tmpDir) + "af_gpu_check_" + std::to_string(GetCurrentProcessId()) + "_" + what + ".txt";
+  DeleteFileW(af::pathOf(res).c_str());
+  std::string cmd = "\"" + af::utf8Of(exe) + "\" --child " + what + " --luid " + luid + " --result \"" + res + "\" --spv \"" + a.spv + "\"";
   for (auto& m : a.models) cmd += " --model \"" + m + "\"";
   // the child ends with this process, whatever ends it
   HANDLE job = CreateJobObjectA(nullptr, nullptr);
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
   li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
-  STARTUPINFOA si{sizeof si};
+  STARTUPINFOW si{sizeof si};
   PROCESS_INFORMATION pi{};
-  if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+  std::wstring wcmd = af::pathOf(cmd).native();
+  if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
     CloseHandle(job);
     t.why = "the check could not be started";
     return t;
@@ -409,7 +410,7 @@ Trial runChild(const Args& a, const char* what, const std::string& luid, const s
     t.why = "no answer in time";
   } else {
     GetExitCodeProcess(pi.hProcess, &code);
-    std::ifstream f(res);
+    std::ifstream f(af::pathOf(res));
     std::string st, text, m, p;
     if (code != 0) {
       char b[64];
@@ -424,7 +425,7 @@ Trial runChild(const Args& a, const char* what, const std::string& luid, const s
     }
   }
   CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
-  DeleteFileA(res.c_str());
+  DeleteFileW(af::pathOf(res).c_str());
   printf("trial %s: %s %s (matrix %.3f ms, compat %.3f ms)\n", what, t.ok ? "ok" : "FAILED", t.why.c_str(), t.matrixMs, t.compatMs);
   return t;
 }
@@ -458,16 +459,16 @@ void writeResults(const std::filesystem::path& path, const std::vector<Entry>& v
   auto tmp = path;
   tmp += L".tmp";
   HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-  if (h == INVALID_HANDLE_VALUE) kvkFail("cannot write %s", tmp.string().c_str());
+  if (h == INVALID_HANDLE_VALUE) kvkFail("cannot write %s", af::utf8Of(tmp.native()).c_str());
   DWORD n = 0;
   const bool ok = WriteFile(h, s.data(), (DWORD)s.size(), &n, nullptr) && n == s.size() && FlushFileBuffers(h);
   CloseHandle(h);
   if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    kvkFail("cannot write %s", path.string().c_str());
+    kvkFail("cannot write %s", af::utf8Of(path.native()).c_str());
 }
 
 int check(const Args& a) {
-  const auto path = a.out.empty() ? resultPath() : std::filesystem::path(a.out);
+  const auto path = a.out.empty() ? resultPath() : af::pathOf(a.out);
   const std::string shaders = shaderHash(a.spv);
   if (shaders.empty()) kvkFail("SR shaders not found in %s", a.spv.c_str());
   std::vector<std::string> models;
@@ -603,13 +604,13 @@ int check(const Args& a) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);  // inherited by the children
   Args a;
   for (int i = 1; i < argc; i++) {
-    const std::string k = argv[i];
-    auto val = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
+    const std::string k = af::utf8Of(argv[i]);
+    auto val = [&]() { return i + 1 < argc ? af::utf8Of(argv[++i]) : std::string(); };
     if (k == "--force") a.force = true;
     else if (k == "--matrix") a.matrix = true;
     else if (k == "--out") a.out = val();

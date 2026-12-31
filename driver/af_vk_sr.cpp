@@ -261,7 +261,7 @@ void VkSr::initSr(const std::string& modelDir, const std::string& spvDir) {
   d.model = modelDir + "\\model.kvk";
   d.spv = spvDir;
   {
-    std::ifstream mf(d.model, std::ios::binary);
+    std::ifstream mf(pathOf(d.model), std::ios::binary);
     int32_t h[16] = {};
     mf.read((char*)h, sizeof h);
     if (!mf) kvkFail("cannot read %s", d.model.c_str());

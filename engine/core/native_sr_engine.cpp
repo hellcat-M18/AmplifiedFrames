@@ -1,6 +1,7 @@
 #include "native_sr_engine.h"
 
 #include "json.h"
+#include "paths.h"
 #include "native_sr_shaders.h"
 
 #include <algorithm>
@@ -80,7 +81,7 @@ float f16ToF32(uint16_t h) {
 
 std::vector<uint8_t> readBinFile(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
-  if (!f) throw std::runtime_error("NativeSrEngine: cannot open " + p.string());
+  if (!f) throw std::runtime_error("NativeSrEngine: cannot open " + utf8Of(p.native()));
   return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
 }
 
@@ -156,7 +157,7 @@ void NativeSrEngine::loadRec(const Json& meta, const uint8_t* wb) {
 }
 
 void NativeSrEngine::load() {
-  fs::path dir(cfg.modelDir);
+  const fs::path dir = pathOf(cfg.modelDir);
   Json meta = Json::parse(readTextFile(dir / "meta.json"));
   Json quant = Json::parse(readTextFile(dir / "quant.json"));
   auto wb = readBinFile(dir / "weights.bin");
