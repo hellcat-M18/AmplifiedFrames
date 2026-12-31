@@ -34,10 +34,10 @@ namespace af {
 class PoseTrace {
  public:
   static constexpr uint32_t kN = 128, kFrames = 1800, kMaxFiles = 12;  // 1800 = 20 s at 90 fps, ~90 MB
-  enum Flags : uint32_t { kDoubled = 1, kCompositor = 2, kFgOn = 4, kHandled = 8, kThumb = 16, kDashboard = 32, kOut1 = 64, kOut2 = 128, kDropped = 256 };
+  enum Flags : uint32_t { kDoubled = 1, kCompositor = 2, kFgOn = 4, kHandled = 8, kThumb = 16, kDashboard = 32, kOut1 = 64, kOut2 = 128, kDropped = 256, kLate = 512 };
   static constexpr uint32_t kCompositorSync = 0xffffffffu;
-  // the app's frames reach us about one app frame late: pred of doubled frames falls from 16-30 ms to below this and
-  // stays there. In ordinary recordings it does so for 3 frames in a row at most
+  // the app's frames reach us about one app frame late: pred of doubled frames, without the extra frames VD asks for
+  // (PredictionMask), falls from 16-30 ms to below this (kLate) and stays there. In ordinary recordings it does so for 3 frames in a row at most
   static constexpr float kLatePred = 0.012f;
   static constexpr uint32_t kLateRun = 20;
 #pragma pack(push, 4)
@@ -177,7 +177,7 @@ class PoseTrace {
         const Rec& r = ring[q % kFrames];
         dropped |= r.seq == q && (r.flags & kDropped);
         if (r.seq != q || (r.flags & (kDoubled | kCompositor | kDashboard)) != kDoubled) continue;
-        run = r.pred < kLatePred ? run + 1 : 0;
+        run = r.flags & kLate ? run + 1 : 0;
         if (run > longest) longest = run;
       }
       const bool late = longest >= kLateRun || dropped;

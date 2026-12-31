@@ -21,6 +21,14 @@
 //   texture; a stall (stall_test_s) leaves one frame waiting, whose picture is then the next frame's; a frame that costs no
 //   time uses up the lead. Every stretch of wrong pairs must end after a few frames. --off: without the drain, to see that
 //   the model does stay in that state. The rules of QueueDrain are checked first, on their own.
+//
+//   af_pose_trace_test <dir> --timing: what SteamVR hears of VD's frame timing (the prediction must pass)
+//   --opens N --extra 3: the same recordings with VD asking for 3 extra predicted frames
+//   af_pose_trace_test <dir> --edge [--sec 8] [--fg] [--nosr] [--ham 0|1|2] [--size 1024] [--turn 1.0]
+//   (2026-12-31, a user report: the edge of the view flickers, mixed with black, when the head is shaken): the app leaves
+//   the hidden area black (an oval, off the middle, about a tenth of the picture). Every picture handed to VD is compared
+//   with the scene at the pose it is handed over with, in the visible part. --ham: the mesh the headset offers (0 none,
+//   1 as the app draws it, 2 upside down), --turn: how fast the head moves
 #include "../af_proxy_driver.cpp"
 
 #include <timeapi.h>
@@ -89,7 +97,10 @@ struct FakeVd : IVRDriverDirectModeComponent {
     UINT w = 0, h = 0;
     double t = 0.0;
     bool used = false;
+    HmdMatrix34_t pose{};
+    int out = 0;  // --edge: 1 = the app frame's first picture (generated with --fg), 2 = the second
   };
+  int outOfFrame = 0;
   bool check = false;
   Shot shot[8];
   int shotIdx = 0;
@@ -97,7 +108,8 @@ struct FakeVd : IVRDriverDirectModeComponent {
   std::unordered_map<SharedTextureHandle_t, ComPtr<ID3D11Texture2D>> syncs, eyes;
   std::function<void(const Shot&, const uint8_t*, UINT pitch)> onShot;
   uint32_t syncMissed = 0;
-  void SubmitLayer(const SubmitLayerPerEye_t (&eye)[2]) override { layer = eye[0].hTexture; }
+  HmdMatrix34_t layerPose{};
+  void SubmitLayer(const SubmitLayerPerEye_t (&eye)[2]) override { layer = eye[0].hTexture, layerPose = eye[0].mHmdPose; }
   void look(Shot& s) {
     if (!s.used) return;
     s.used = false;
@@ -136,15 +148,22 @@ struct FakeVd : IVRDriverDirectModeComponent {
     km->ReleaseSync(0);
     ctx->Flush();
     s.t = qpcMsNow();
+    s.pose = layerPose;
+    s.out = outOfFrame;
     s.used = true;
   }
   void Present(SharedTextureHandle_t sync) override {
+    outOfFrame++;
     if (check) take(sync);
     if (taken > qpcMsNow()) sleepUntil(taken);
     taken = vsyncAfter(qpcMsNow());
   }
   void PostPresent(const Throttling_t*) override { sleepUntil(vsyncAfter(qpcMsNow())); }
-  void GetFrameTiming(DriverDirectMode_FrameTiming*) override {}
+  uint32_t extra = 0;  // frames to predict on top, as VD asks for them
+  void GetFrameTiming(DriverDirectMode_FrameTiming* t) override {
+    t->m_nNumFramePresents = 2, t->m_nNumMisPresented = 1, t->m_nNumDroppedFrames = 1;
+    t->m_nReprojectionFlags = VRCompositor_ReprojectionAsync | VRCompositor_ReprojectionMotion | 0x100u | extra << 4;
+  }
 };
 struct FakeDisplay : IVRDisplayComponent {
   void GetWindowBounds(int32_t*, int32_t*, uint32_t*, uint32_t*) override {}
@@ -190,7 +209,27 @@ struct FakeHost : IVRServerDriverHost {
   void SetDisplayProjectionRaw(uint32_t, const HmdRect2_t&, const HmdRect2_t&) override {}
   void SetRecommendedRenderTargetSize(uint32_t, uint32_t, uint32_t) override {}
 };
-/** Only the refresh rate. */
+// --edge: the hidden area, everything outside this oval (0..1, v down)
+constexpr float kHamX = 0.5f, kHamY = 0.47f, kHamRx = 0.515f, kHamRy = 0.55f;
+int g_ham = 0;
+bool hiddenAt(float u, float v) {
+  const float a = (u - kHamX) / kHamRx, b = (v - kHamY) / kHamRy;
+  return a * a + b * b > 1.0f;
+}
+std::vector<HmdVector2_t> hiddenMesh() {  // a ring of triangles from the oval outwards
+  std::vector<HmdVector2_t> t;
+  const int n = 96;
+  for (int i = 0; i < n; i++) {
+    auto at = [&](int k, float r) {
+      const float a = 6.2831853f * (float)k / n;
+      const float v = kHamY + kHamRy * r * sinf(a);
+      return HmdVector2_t{{kHamX + kHamRx * r * cosf(a), g_ham == 2 ? 1.0f - v : v}};
+    };
+    for (const auto& q : {at(i, 1.0f), at(i, 2.0f), at(i + 1, 1.0f), at(i + 1, 1.0f), at(i, 2.0f), at(i + 1, 2.0f)}) t.push_back(q);
+  }
+  return t;
+}
+/** The refresh rate, and with --ham the hidden area. */
 struct FakeProps : IVRProperties {
   ETrackedPropertyError ReadPropertyBatch(PropertyContainerHandle_t, PropertyRead_t* b, uint32_t n) override {
     for (uint32_t i = 0; i < n; i++) {
@@ -201,6 +240,14 @@ struct FakeProps : IVRProperties {
         b[i].unTag = k_unFloatPropertyTag;
         b[i].unRequiredBufferSize = sizeof(float);
         b[i].eError = TrackedProp_Success;
+      }
+      if (g_ham && (b[i].prop == Prop_DisplayHiddenArea_Binary_Start || b[i].prop == Prop_DisplayHiddenArea_Binary_Start + 1)) {
+        static const auto mesh = hiddenMesh();
+        const uint32_t bytes = (uint32_t)(mesh.size() * sizeof mesh[0]);
+        b[i].unTag = k_unHiddenAreaPropertyTag;
+        b[i].unRequiredBufferSize = bytes;
+        b[i].eError = b[i].unBufferSize >= bytes ? TrackedProp_Success : TrackedProp_BufferTooSmall;
+        if (b[i].unBufferSize >= bytes) std::memcpy(b[i].pvBuffer, mesh.data(), bytes);
       }
     }
     return TrackedProp_Success;
@@ -408,6 +455,114 @@ int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool 
 }  // namespace
 
 namespace {
+int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig cfg) {
+  FakeVd vd;
+  makeDevice(vd.dev, vd.ctx);
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  makeDevice(dev, ctx);
+  auto proxy = std::make_unique<ProxyDirectModeComponent>(&vd);
+  constexpr int kPics = 48;
+  World world;
+  for (auto& v : world.px) v = (uint8_t)(100 + v * 120 / 255);
+  std::vector<uint32_t> pics[kPics], full[kPics];
+  M3 heads[kPics];
+  std::vector<uint8_t> band((size_t)kSize * kSize);  // 0 hidden, 1 the outer tenth of the visible part, 2 the rest
+  for (UINT y = 0; y < kSize; y++)
+    for (UINT x = 0; x < kSize; x++) {
+      const float u = (x + 0.5f) / kSize, v = (y + 0.5f) / kSize, a = (u - kHamX) / kHamRx, b = (v - kHamY) / kHamRy;
+      band[(size_t)y * kSize + x] = hiddenAt(u, v) ? 0 : (a * a + b * b > 0.81f || std::min({u, v, 1 - u, 1 - v}) < 0.05f) ? 1 : 2;
+    }
+  for (int i = 0; i < kPics; i++) {
+    heads[i] = headAt(i * 22.2 * turn);
+    full[i].resize((size_t)kSize * kSize);
+    world.draw(heads[i], full[i]);
+    pics[i] = full[i];
+    for (size_t k = 0; k < band.size(); k++)
+      if (!band[k]) pics[i][k] = 0xff000000u;
+  }
+  IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2];
+  ComPtr<ID3D11Texture2D> eyeTex[2];
+  for (int e = 0; e < 2; e++) {
+    proxy->CreateSwapTextureSet(4242, &sd, &eye[e]);
+    hr(dev->OpenSharedResource((HANDLE)(uintptr_t)eye[e].rSharedTextureHandles[0], IID_PPV_ARGS(&eyeTex[e])), "eye texture");
+  }
+  HANDLE hSync = nullptr;
+  auto sync = makeShared(dev.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, hSync);
+  ComPtr<IDXGIKeyedMutex> km;
+  hr(sync.As(&km), "sync mutex");
+  struct Sum {
+    double err[3] = {}, darker[3] = {};
+    uint64_t n[3] = {}, bad[3] = {};
+    uint32_t shots = 0;
+  } sum[3];
+  uint32_t saved = 0;
+  vd.onShot = [&](const FakeVd::Shot& s, const uint8_t* px, UINT pitch) {
+    int i = 0;
+    while (i < kPics && std::memcmp(heads[i].m[0], s.pose.m[0], 12)) i++;
+    if (i == kPics || s.w != kSize || s.out < 1 || s.out > 2) return;
+    Sum& q = sum[s.out];
+    q.shots++;
+    uint64_t nowBad = 0;
+    for (UINT y = 0; y < s.h; y++)
+      for (UINT x = 0; x < s.w; x++) {
+        const size_t k = (size_t)y * kSize + x;
+        const int b = band[k], d = (int)px[(size_t)y * pitch + x * 4 + 1] - (int)(full[i][k] >> 8 & 255);
+        q.n[b]++, q.err[b] += std::abs(d), q.darker[b] += std::max(0, -d), q.bad[b] += d < -30;
+        nowBad += b && d < -30;
+      }
+    if (nowBad * 500 > band.size() && saved < 6) {
+      char name[260];
+      snprintf(name, sizeof name, "%s\\edge_%u_out%d.pgm", dir, saved++, s.out);
+      if (FILE* f = nullptr; fopen_s(&f, name, "wb") == 0 && f) {
+        fprintf(f, "P5\n%u %u\n255\n", s.w, s.h);
+        for (UINT y = 0; y < s.h; y++)
+          for (UINT x = 0; x < s.w; x++) fputc(px[(size_t)y * pitch + x * 4 + 1], f);
+        fclose(f);
+      }
+    }
+  };
+  const double t0 = qpcMsNow();
+  g_t0 = t0;
+  double degMax = 0.0;
+  for (int i = 1; i < kPics; i++) {
+    double tr = 0.0;
+    for (int r = 0; r < 3; r++)
+      for (int j = 0; j < 3; j++) tr += heads[i].m[r][j] * heads[i - 1].m[r][j];
+    degMax = std::max(degMax, std::acos(std::min(1.0, (tr - 1.0) / 2.0)) * 57.29578);
+  }
+  for (int frames = 0; qpcMsNow() - t0 < sec * 1000.0; frames++) {
+    vd.check = qpcMsNow() - t0 > 3000.0;  // the engines load first
+    const int c = frames % (2 * kPics - 2), i = c < kPics ? c : 2 * kPics - 2 - c;
+    hr(km->AcquireSync(0, 1000), "sync");
+    for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[i].data(), kSize * 4, 0);
+    km->ReleaseSync(0);
+    ctx->Flush();
+    IVRDriverDirectModeComponent::SubmitLayerPerEye_t l[2] = {};
+    for (int e = 0; e < 2; e++) {
+      l[e].hTexture = eye[e].rSharedTextureHandles[0];
+      l[e].bounds = {0.0f, 0.0f, 1.0f, 1.0f};
+      for (int r = 0; r < 3; r++)
+        for (int j = 0; j < 3; j++) l[e].mHmdPose.m[r][j] = heads[i].m[r][j];
+      l[e].flHmdPosePredictionTimeInSecondsFromNow = 0.025f;
+    }
+    vd.outOfFrame = 0;
+    proxy->SubmitLayer(l);
+    proxy->Present((SharedTextureHandle_t)hSync);
+    proxy->PostPresent(nullptr);
+    if (fg) Sleep(8);
+  }
+  for (int i = 0; i < 8; i++) vd.look(vd.shot[vd.shotIdx++ % 8]);
+  printf("edge: fg %d sr %d ham %d, up to %.1f deg between frames\n", fg, cfg.srEnabled, g_ham, degMax);
+  for (int o = 1; o < 3; o++)
+    if (const Sum& q = sum[o]; q.shots)
+      printf("  picture %d of a frame (%u): outer part |err| %.2f, over 30 too dark %.3f %% | the rest %.2f, %.3f %%\n", o, q.shots,
+             q.err[1] / q.n[1], 100.0 * q.bad[1] / q.n[1], q.err[2] / q.n[2], 100.0 * q.bad[2] / q.n[2]);
+  proxy.reset();
+  return 0;
+}
+
 /** QueueDrain alone, over minutes of made-up time. */
 bool drainRules() {
   using E = af::QueueDrain::Event;
@@ -440,6 +595,30 @@ bool drainRules() {
   printf("rules: normal %zu drops, short runs %zu, one frame %zu, stubborn %zu, relapsing %zu, always waiting %zu then gave up %d, headset asleep %zu, after giving up again %d: %s\n",
          normal.first.size(), odd.first.size(), once.first.size(), hard.first.size(), relapse.first.size(), always.first.size(), always.second, asleep.first.size(), again.first.back() > 1201e3, ok ? "OK" : "FAILED");
   return ok;
+}
+
+/** What SteamVR hears of VD's timing: with fg one ordinary Present, but the prediction VD asks for; else all as it is. */
+int runTiming(const char* dir, af::DriverConfig cfg) {
+  FakeVd vd;
+  ProxyDirectModeComponent proxy(&vd);
+  bool ok = true;
+  for (const char* mode : {"fg", "passthrough"})
+    for (uint32_t extra : {0u, 2u, 3u}) {
+      cfg.mode = mode;
+      af::IpcHub::instance().setConfigForTest(cfg, dir);
+      vd.extra = extra;
+      DriverDirectMode_FrameTiming t{};
+      t.m_nSize = sizeof t;
+      proxy.GetFrameTiming(&t);
+      const bool fg = cfg.mode == "fg";
+      const bool good = t.m_nReprojectionFlags == ((fg ? 0x4u : 0x10cu) | extra << 4) && t.m_nNumFramePresents == (fg ? 1u : 2u) &&
+                        t.m_nNumMisPresented == (fg ? 0u : 1u) && t.m_nNumDroppedFrames == (fg ? 0u : 1u);
+      printf("timing: %s, VD asks for %u extra frames: flags 0x%x pres %u mis %u drop %u %s\n", mode, extra, t.m_nReprojectionFlags,
+             t.m_nNumFramePresents, t.m_nNumMisPresented, t.m_nNumDroppedFrames, good ? "ok" : "WRONG");
+      ok &= good;
+    }
+  printf(ok ? "TIMING OK\n" : "TIMING FAILED\n");
+  return ok ? 0 : 1;
 }
 
 int runQueue(const char* dir, double sec, bool fg, af::DriverConfig cfg) {
@@ -578,9 +757,10 @@ int main(int argc, char** argv) {
   }
   double sec = 12.0;
   int opens = 1;
-  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false;
-  float scale = 1.0f;
+  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, nosr = false, timing = false;
+  float scale = 1.0f, turn = 1.0f;
   int load = 0;
+  uint32_t extra = 0;
   for (int i = 2; i < argc; i++) {
     if (std::string(argv[i]) == "--sec" && i + 1 < argc) sec = atof(argv[++i]);
     else if (std::string(argv[i]) == "--opens" && i + 1 < argc) opens = atoi(argv[++i]);
@@ -592,6 +772,12 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--slow") slow = true;
     else if (std::string(argv[i]) == "--matrix") matrix = true;
     else if (std::string(argv[i]) == "--queue") queue = true;
+    else if (std::string(argv[i]) == "--timing") timing = true;
+    else if (std::string(argv[i]) == "--extra" && i + 1 < argc) extra = (uint32_t)atoi(argv[++i]);
+    else if (std::string(argv[i]) == "--edge") edge = true;
+    else if (std::string(argv[i]) == "--nosr") nosr = true;
+    else if (std::string(argv[i]) == "--ham" && i + 1 < argc) g_ham = atoi(argv[++i]);
+    else if (std::string(argv[i]) == "--turn" && i + 1 < argc) turn = (float)atof(argv[++i]);
     else if (std::string(argv[i]) == "--size" && i + 1 < argc) kSize = (UINT)atoi(argv[++i]) & ~3u;
     else if (std::string(argv[i]) == "--scale" && i + 1 < argc) scale = (float)atof(argv[++i]);
     else if (std::string(argv[i]) == "--load" && i + 1 < argc) load = atoi(argv[++i]);
@@ -611,6 +797,7 @@ int main(int argc, char** argv) {
   VRDriverContext() = &vrctx;
   static FakeDisplay disp;
   g_realDisplay = &disp;
+  if (timing) return runTiming(argv[1], cfg);
   if (queue) {
     cfg.mode = fg ? "fg" : sr ? "passthrough" : "copy_passthrough";
     cfg.poseTrace = true;
@@ -618,6 +805,13 @@ int main(int argc, char** argv) {
     cfg.stallTestS = 3.0f;
     ipc.setConfigForTest(cfg, argv[1]);
     return runQueue(argv[1], sec, fg, cfg);
+  }
+  if (edge) {
+    cfg.mode = fg ? "fg" : "passthrough";
+    cfg.poseTrace = false;
+    cfg.srEnabled = !nosr;
+    ipc.setConfigForTest(cfg, argv[1]);
+    return runEdge(argv[1], sec, fg, turn, cfg);
   }
   if (toggle) {
     cfg.mode = fg ? "fg" : "passthrough";
@@ -629,6 +823,7 @@ int main(int argc, char** argv) {
   }
 
   FakeVd vd;
+  vd.extra = extra;
   makeDevice(vd.dev, vd.ctx);
   ComPtr<ID3D11Device> dev;
   ComPtr<ID3D11DeviceContext> ctx;
@@ -682,11 +877,14 @@ int main(int argc, char** argv) {
       l[e].bounds = {0.0f, 0.0f, 1.0f, 1.0f};
       for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) l[e].mHmdPose.m[i][j] = head.m[i][j];
-      l[e].flHmdPosePredictionTimeInSecondsFromNow = opens > 1 && part == 1 ? 0.006f : 0.025f;
+      l[e].flHmdPosePredictionTimeInSecondsFromNow = (opens > 1 && part == 1 ? 0.006f : 0.025f) + (float)extra / 90.0f;
     }
     proxy->SubmitLayer(l);
     proxy->Present((SharedTextureHandle_t)hSync);
     proxy->PostPresent(nullptr);
+    DriverDirectMode_FrameTiming ft{};
+    ft.m_nSize = sizeof ft;
+    proxy->GetFrameTiming(&ft);
     Sleep(8);  // the app stays below the refresh rate: every Present is doubled
   }
   cfg.dashboardVisible = true;

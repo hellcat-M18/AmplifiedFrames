@@ -936,17 +936,18 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     real_->GetFrameTiming(pFrameTiming);
     if (pFrameTiming) {
       // timing fix (B, 2026-12-26): our extra Presents to VD make VD's timing counters report
-      // m_nNumFramePresents > 1 / m_nNumMisPresented > 0 and PredictionMask 2..3, which makes the compositor
-      // predict the app's render pose 45-50 ms ahead (flHmdPosePredictionTimeInSecondsFromNow) and oscillate
-      // flags between 0x24 and 0x34. Report an ordinary single-present frame to the compositor in fg mode;
-      // after this sanitation `flags` in DIAG is what the compositor received (pred should drop to ~15 ms).
+      // m_nNumFramePresents > 1 / m_nNumMisPresented > 0. Report an ordinary single-present frame to the compositor in
+      // fg mode; `flags` in DIAG is what the compositor received.
+      // PredictionMask passes since 2026-12-31: VD asks for 2..3 extra frames without fg too (pred ~50 ms, the way to the
+      // headset). Without them the app drew ~30 ms too early a pose with fg on, and the headset had to turn the picture
+      // that much further: its edge came into view when the head moved fast.
       const auto cfg = af::IpcHub::instance().config();
       if (cfg.mode == "fg") {
         pFrameTiming->m_nNumFramePresents = 1u;
         pFrameTiming->m_nNumMisPresented = 0u;
         pFrameTiming->m_nNumDroppedFrames = 0u;
         pFrameTiming->m_nReprojectionFlags &=
-            ~(VRCompositor_PredictionMask | VRCompositor_ThrottleMask | VRCompositor_ReprojectionMotion);
+            ~(VRCompositor_ThrottleMask | VRCompositor_ReprojectionMotion);
       }
       diagFtCount_++;
       diagFtPres_ += pFrameTiming->m_nNumFramePresents;
@@ -1071,6 +1072,8 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     if (!r || queuedLayers_.empty()) return;
     r->layers = (uint32_t)queuedLayers_.size();
     r->pred = queuedLayers_[0].eye[0].flHmdPosePredictionTimeInSecondsFromNow;
+    const uint32_t extra = (diagFtLastFlags_ & VRCompositor_PredictionMask) >> 4;  // frames VD asked for on top
+    if (r->pred - (float)(extra * vsyncMs_ / 1000.0) < af::PoseTrace::kLatePred) r->flags |= af::PoseTrace::kLate;
     std::memcpy(r->pose, queuedLayers_[0].eye[0].mHmdPose.m, sizeof r->pose);
     if (cfg.dashboardVisible) r->flags |= af::PoseTrace::kDashboard;
     if (auto* host = VRServerDriverHost()) {
