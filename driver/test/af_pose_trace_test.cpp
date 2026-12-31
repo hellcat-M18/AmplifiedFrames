@@ -15,6 +15,12 @@
 //   frames with pixels far darker than anything in the scene. --scale: the eye size with SR on (Render Scale),
 //   --load N: another device keeps the GPU busy, --slow: seconds between the switches instead of fractions of one,
 //   --matrix: as chosen in the GUI (used only if gpu_check.json has it verified; AF_SR_PATH forces a path)
+//
+//   af_pose_trace_test <dir> --queue [--sec 20] [--fg] [--sr] [--off]
+//   (2026-12-31, the pose mismatch): SteamVR modelled as in the recording of it. The app draws every frame into one
+//   texture; a stall (stall_test_s) leaves one frame waiting, whose picture is then the next frame's; a frame that costs no
+//   time uses up the lead. Every stretch of wrong pairs must end after a few frames. --off: without the drain, to see that
+//   the model does stay in that state. The rules of QueueDrain are checked first, on their own.
 #include "../af_proxy_driver.cpp"
 
 #include <timeapi.h>
@@ -398,6 +404,163 @@ int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool 
 }
 }  // namespace
 
+namespace {
+/** QueueDrain alone, over minutes of made-up time. */
+bool drainRules() {
+  using E = af::QueueDrain::Event;
+  auto run = [](double sec, auto&& gapOf, double dt = 22.2) {  // gapOf(ms, drops so far); returns when the drops came
+    af::QueueDrain d;
+    std::vector<double> at;
+    bool gaveUp = false;
+    for (double t = 0; t < sec * 1000.0; t += dt) {
+      const E e = d.step(t, gapOf(t, at.size()));
+      if (e == E::Drop) at.push_back(t);
+      gaveUp |= e == E::GaveUp;
+    }
+    return std::make_pair(at, gaveUp);
+  };
+  const auto normal = run(600, [](double, size_t) { return 1.7; });
+  const auto odd = run(600, [k = 0](double, size_t) mutable { return ++k % 10 ? 0.0 : 2.0; });  // never 10 in a row
+  const auto once = run(600, [](double t, size_t n) { return t > 5000.0 && n < 1 ? 0.0 : 1.7; });
+  const auto hard = run(600, [](double t, size_t n) { return t > 5000.0 && n < 3 ? 0.0 : 1.7; });  // one drop is not enough
+  const auto always = run(3600, [](double, size_t) { return 0.0; });
+  // each drop helps for 5 frames only: the pauses must grow
+  const auto relapse = run(600, [seen = (size_t)0, free = 0](double, size_t n) mutable {
+    if (n != seen) seen = n, free = 5;
+    return free-- > 0 ? 1.7 : 0.0;
+  });
+  const auto asleep = run(600, [](double, size_t) { return 0.0; }, 101.0);
+  // gave up in the first 20 minutes, then a second without waiting: the next time counts again
+  const auto again = run(1300, [](double t, size_t) { return t > 1200e3 && t < 1201e3 ? 1.7 : 0.0; });
+  const bool ok = asleep.first.empty() && !asleep.second && again.second && again.first.back() > 1201e3 && relapse.first.size() >= 5 && relapse.first.size() < 20 && normal.first.empty() && odd.first.empty() && once.first.size() == 1 && once.first[0] < 5300.0 && hard.first.size() == 3 &&
+                  hard.first[2] < 5800.0 && always.second && always.first.size() < 25;
+  printf("rules: normal %zu drops, short runs %zu, one frame %zu, stubborn %zu, relapsing %zu, always waiting %zu then gave up %d, headset asleep %zu, after giving up again %d: %s\n",
+         normal.first.size(), odd.first.size(), once.first.size(), hard.first.size(), relapse.first.size(), always.first.size(), always.second, asleep.first.size(), again.first.back() > 1201e3, ok ? "OK" : "FAILED");
+  return ok;
+}
+
+int runQueue(const char* dir, double sec, bool fg, af::DriverConfig cfg) {
+  if (!drainRules()) return 1;
+  auto& ipc = af::IpcHub::instance();
+  struct CountingVd : FakeVd {
+    uint32_t calls = 0;
+    void Present(SharedTextureHandle_t s) override { calls++; FakeVd::Present(s); }
+    void PostPresent(const Throttling_t* t) override { calls++; FakeVd::PostPresent(t); }
+    void SubmitLayer(const SubmitLayerPerEye_t (&eye)[2]) override { calls++; FakeVd::SubmitLayer(eye); }
+  } vd;
+  makeDevice(vd.dev, vd.ctx);
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  makeDevice(dev, ctx);
+  auto proxy = std::make_unique<ProxyDirectModeComponent>(&vd);
+  constexpr int kPics = 64;
+  World world;
+  std::vector<uint32_t> pics[kPics];
+  M3 heads[kPics];
+  for (int i = 0; i < kPics; i++) {
+    heads[i] = headAt(i * 22.2);
+    pics[i].resize((size_t)kSize * kSize);
+    world.draw(heads[i], pics[i]);
+  }
+  auto at = [&](int n) { const int k = n % (2 * kPics - 2); return k < kPics ? k : 2 * kPics - 2 - k; };
+  IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2];
+  ComPtr<ID3D11Texture2D> eyeTex[2];
+  for (int e = 0; e < 2; e++) {
+    proxy->CreateSwapTextureSet(4242, &sd, &eye[e]);
+    hr(dev->OpenSharedResource((HANDLE)(uintptr_t)eye[e].rSharedTextureHandles[0], IID_PPV_ARGS(&eyeTex[e])), "eye texture");
+  }
+  HANDLE hSync = nullptr;
+  auto sync = makeShared(dev.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, hSync);
+  ComPtr<IDXGIKeyedMutex> km;
+  hr(sync.As(&km), "sync mutex");
+  const double t0 = qpcMsNow();
+  g_t0 = t0;
+  bool ahead = false;
+  std::atomic<double> holdUntil{0.0};  // > 0: the sync texture is held until then; a thread of its own lets it go
+  std::atomic<bool> done{false};
+  std::thread holder([&] {
+    while (!done) {
+      if (const double u = holdUntil.load(); u > 0.0 && qpcMsNow() >= u) {
+        km->ReleaseSync(0);
+        holdUntil = 0.0;
+      }
+      YieldProcessor();
+    }
+  });
+  int frames = 0, stalls = 0, drops = 0, untaken = 0, seen = 0, wrong = 0, run = 0, longest = 0;
+  for (; qpcMsNow() - t0 < sec * 1000.0; frames++) {
+    if (!ahead) Sleep(fg ? 10 : 2);  // the frame is not there yet; a frame that waits needs no time at all
+    const int pic = at(frames + (ahead ? 1 : 0)), pose = at(frames);
+    if (!ahead) {  // a waiting frame was drawn already, before our PostPresent returned
+      hr(km->AcquireSync(0, 1000), "sync");
+      for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[pic].data(), kSize * 4, 0);
+      km->ReleaseSync(0);
+      ctx->Flush();
+    }
+    IVRDriverDirectModeComponent::SubmitLayerPerEye_t l[2] = {};
+    for (int e = 0; e < 2; e++) {
+      l[e].hTexture = eye[e].rSharedTextureHandles[0];
+      l[e].bounds = {0.0f, 0.0f, 1.0f, 1.0f};
+      for (int r = 0; r < 3; r++)
+        for (int j = 0; j < 3; j++) l[e].mHmdPose.m[r][j] = heads[pose].m[r][j];
+      l[e].flHmdPosePredictionTimeInSecondsFromNow = ahead ? 0.003f : 0.025f;
+    }
+    const uint32_t before = vd.calls;
+    // SteamVR waits (up to 100 ms) for the driver to take the sync texture, of a dropped frame too. Held here for the
+    // first 2 ms of a waiting frame's Present: a Present that is back before did not take it.
+    if (ahead) {
+      hr(km->AcquireSync(0, 1000), "sync");
+      holdUntil = qpcMsNow() + 2.0;
+    }
+    proxy->SubmitLayer(l);
+    proxy->Present((SharedTextureHandle_t)hSync);
+    const bool took = holdUntil.load() == 0.0;
+    while (holdUntil.load() > 0.0) YieldProcessor();
+    // the app goes on meanwhile: when it is ahead, the picture after the next one is drawn now
+    const bool wasAhead = ahead;
+    if (ahead) {
+      hr(km->AcquireSync(0, 1000), "sync");
+      for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[at(frames + 2)].data(), kSize * 4, 0);
+      km->ReleaseSync(0);
+      ctx->Flush();
+    }
+    const double c = qpcMsNow();
+    proxy->PostPresent(nullptr);
+    const double post = qpcMsNow() - c;
+    if (vd.calls == before) {
+      drops++;
+      untaken += !took;
+      ahead = false;  // the lead is used up; the picture drawn above is the next frame's
+      continue;
+    }
+    seen++;
+    wrong += wasAhead;
+    run = wasAhead ? run + 1 : 0;
+    longest = std::max(longest, run);
+    if (!ahead && post > 80.0) {
+      stalls++;
+      ahead = true;
+      hr(km->AcquireSync(0, 1000), "sync");
+      for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[at(frames + 2)].data(), kSize * 4, 0);
+      km->ReleaseSync(0);
+      ctx->Flush();
+    }
+  }
+  done = true;
+  holder.join();
+  cfg.dashboardVisible = true;
+  ipc.setConfigForTest(cfg, dir);
+  proxy->Present((SharedTextureHandle_t)hSync);
+  proxy->PostPresent(nullptr);
+  proxy.reset();
+  const bool ok = !untaken && stalls >= (cfg.queueDrain ? 3 : 1) && (cfg.queueDrain ? drops == stalls - (ahead ? 1 : 0) && longest <= (int)af::QueueDrain::kRun : drops == 0 && longest > 100);
+  printf("queue: %d frames, %d stalls, %d dropped (%d without taking the sync texture), %d frames with a wrong pair (longest stretch %d)\nQUEUE %s\n", frames, stalls, drops, untaken, wrong,
+         longest, ok ? "OK" : "FAILED");
+  return ok ? 0 : 1;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "af_pose_trace_test <dir> [--sec 12] [--fg] [--sr] [--good] [--off] [--opens N]\n");
@@ -405,7 +568,7 @@ int main(int argc, char** argv) {
   }
   double sec = 12.0;
   int opens = 1;
-  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false;
+  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false;
   float scale = 1.0f;
   int load = 0;
   for (int i = 2; i < argc; i++) {
@@ -418,6 +581,7 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--toggle") toggle = true;
     else if (std::string(argv[i]) == "--slow") slow = true;
     else if (std::string(argv[i]) == "--matrix") matrix = true;
+    else if (std::string(argv[i]) == "--queue") queue = true;
     else if (std::string(argv[i]) == "--size" && i + 1 < argc) kSize = (UINT)atoi(argv[++i]) & ~3u;
     else if (std::string(argv[i]) == "--scale" && i + 1 < argc) scale = (float)atof(argv[++i]);
     else if (std::string(argv[i]) == "--load" && i + 1 < argc) load = atoi(argv[++i]);
@@ -437,6 +601,14 @@ int main(int argc, char** argv) {
   VRDriverContext() = &vrctx;
   static FakeDisplay disp;
   g_realDisplay = &disp;
+  if (queue) {
+    cfg.mode = fg ? "fg" : sr ? "passthrough" : "copy_passthrough";
+    cfg.poseTrace = true;
+    cfg.queueDrain = !off;
+    cfg.stallTestS = 3.0f;
+    ipc.setConfigForTest(cfg, argv[1]);
+    return runQueue(argv[1], sec, fg, cfg);
+  }
   if (toggle) {
     cfg.mode = fg ? "fg" : "passthrough";
     cfg.poseTrace = false;

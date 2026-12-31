@@ -33,7 +33,7 @@ namespace af {
 class PoseTrace {
  public:
   static constexpr uint32_t kN = 128, kFrames = 1800, kMaxFiles = 12;  // 1800 = 20 s at 90 fps, ~90 MB
-  enum Flags : uint32_t { kDoubled = 1, kCompositor = 2, kFgOn = 4, kHandled = 8, kThumb = 16, kDashboard = 32, kOut1 = 64, kOut2 = 128 };
+  enum Flags : uint32_t { kDoubled = 1, kCompositor = 2, kFgOn = 4, kHandled = 8, kThumb = 16, kDashboard = 32, kOut1 = 64, kOut2 = 128, kDropped = 256 };
   static constexpr uint32_t kCompositorSync = 0xffffffffu;
   // the app's frames reach us about one app frame late: pred of doubled frames falls from 16-30 ms to below this and
   // stays there. In ordinary recordings it does so for 3 frames in a row at most
@@ -144,7 +144,7 @@ class PoseTrace {
     watchCv_.notify_one();
   }
   /** Writes the ring to a file on a thread and starts a new one. At most kMaxFiles are kept per start: the oldest file of
-   *  this start without a late stretch makes room, those with one stay. */
+   *  this start without a late stretch or a dropped frame makes room, those with one stay. */
   void dump(const float proj[4], double nowMs) {
     if (!ring_ || !cur_) return;
     if (writer_.joinable()) writer_.join();  // saved_ belongs to the writer until here
@@ -171,13 +171,15 @@ class PoseTrace {
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
       uint32_t run = 0, longest = 0;
+      bool dropped = false;
       for (uint64_t q = first; q <= last; q++) {
         const Rec& r = ring[q % kFrames];
+        dropped |= r.seq == q && (r.flags & kDropped);
         if (r.seq != q || (r.flags & (kDoubled | kCompositor | kDashboard)) != kDoubled) continue;
         run = r.pred < kLatePred ? run + 1 : 0;
         if (run > longest) longest = run;
       }
-      const bool late = longest >= kLateRun;
+      const bool late = longest >= kLateRun || dropped;
       if (saved_.size() >= kMaxFiles) {
         auto old = saved_.begin();
         while (old != saved_.end() && old->late) ++old;

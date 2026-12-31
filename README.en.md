@@ -104,7 +104,7 @@ See [models/README.md](models/README.md) for the terms of the weights and [DATAS
 ## Known issues
 
 - Generated frames can break up in fast motion or on fine repeating patterns.
-- With frame generation on, the picture can appear out of step with your head movement (pose mismatch). An earlier fix did not remove it completely. When it happens, opening and closing the SteamVR dashboard once may clear it.
+- With frame generation on, the picture can appear out of step with your head movement (pose mismatch). Since `v0.1.0-pre2` the driver detects this state and recovers from it by itself, but we are still checking whether that works in every case. If it stays, opening and closing the SteamVR dashboard once may clear it.
 - Frame generation is 2x only.
 
 To report a bug, use **Report Bug** in the app. Describe the problem, when it happens and how often, then press Create. The app adds your PC's hardware, software versions, settings and recent logs, and produces a text and a zip of the logs. Paste the text into the GitHub page that opens, attach the zip and submit it (a GitHub account is required). English and Japanese are both fine.

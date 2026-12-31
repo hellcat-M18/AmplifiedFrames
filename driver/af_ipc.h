@@ -49,6 +49,8 @@ struct DriverConfig {
   int jitterPhases = 8;
   bool dashboardVisible = false;  // runtime state from the GUI (IPC "dashboard_visible" only, never from config.json)
   bool poseTrace = false;  // record the last 20 s and write them when the dashboard opens (af_pose_trace.h)
+  bool queueDrain = true;   // drop one frame when the app's frames always wait in SteamVR's queue (af_queue_drain.h)
+  float stallTestS = 0.0f;  // test: every so many seconds PostPresent takes 108 ms longer, what brings that state about
   bool verboseLog = false;
 };
 

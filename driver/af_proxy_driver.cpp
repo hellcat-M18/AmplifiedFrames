@@ -6,6 +6,7 @@
 #include "af_d3d11_bridge.h"
 #include "af_ipc.h"
 #include "af_pose_trace.h"
+#include "af_queue_drain.h"
 
 #include <algorithm>
 #include <array>
@@ -463,6 +464,12 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
       }
     }
 
+    if (dropMs_ > 0.0) {
+      ipc.log("queue: the next frame came %.1f ms after the dropped one", t0 - dropMs_);
+      dropMs_ = 0.0;
+    }
+    const bool drop = useBridge && drainQueue(cfg, t0, gapMs, compositorFrame);
+    bool dropped = false;
     if (useBridge) {
       uint64_t activeSlot = 0;  // the slot's id (2026-12-16: not its address, which a later slot can get again)
       lastBridgeUseMs_ = t0;
@@ -552,8 +559,16 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
             diagPredCount_++;
           }
           bridge_.setCrop(crop_.on, crop_.x, crop_.y);
-          if (bridge_.ingestEyePair(queuedLayers_[0].eye[0].hTexture, queuedLayers_[0].eye[1].hTexture, layer0Info.flags, syncTexture)) {
-            trace_.picture(bridge_.device(), bridge_.context(), bridge_.currentRingView());
+          // a frame to drop goes this far too: SteamVR waits up to 100 ms for the driver to take the sync texture
+          // (WaitForAcquire in vrcompositor.txt), which made two of the first three drops a visible hitch (2026-12-31)
+          const bool ingested = bridge_.ingestEyePair(queuedLayers_[0].eye[0].hTexture, queuedLayers_[0].eye[1].hTexture, layer0Info.flags, syncTexture);
+          if (ingested) trace_.picture(bridge_.device(), bridge_.context(), bridge_.currentRingView());
+          if (ingested && drop) {
+            bridge_.dropPrevFrame();  // lastBridgeSeq_ stays behind: the next frame starts without a previous one
+            dropped = dropPost_ = true;
+            dropMs_ = t0;
+            ipc.log("queue: frame dropped (try %u, %u in it)", drain_.tries(), drain_.dropsOfTry());
+          } else if (ingested) {
             traceOut_ = 0;
             if (trace_.on())
               bridge_.setOutputTap([this](ID3D11Texture2D* left, uint32_t index) {
@@ -730,7 +745,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
       }
     }
 
-    if (!handled) {
+    if (!handled && !dropped) {
       std::lock_guard<std::mutex> lk(realMu_);
       st.fgActive = 0;
       for (const auto& lp : queuedLayers_) {
@@ -744,7 +759,8 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
 
     if (auto* r = trace_.cur())
       r->flags |= (tlCur_.dbl ? af::PoseTrace::kDoubled : 0u) | (compositorFrame ? af::PoseTrace::kCompositor : 0u) |
-                  (fgOn_ ? af::PoseTrace::kFgOn : 0u) | (handled ? af::PoseTrace::kHandled : 0u),
+                  (fgOn_ ? af::PoseTrace::kFgOn : 0u) | (handled ? af::PoseTrace::kHandled : 0u) |
+                  (dropped ? af::PoseTrace::kDropped : 0u),
           r->slot = (uint32_t)lastBridgeSlot_;
 
     if (useBridge && (t0 - diagLastLogMs_ >= 1000.0)) {
@@ -871,6 +887,13 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
   }
 
   void PostPresent(const Throttling_t* pThrottling) override {
+    if (dropPost_) {  // VD did not get this frame
+      dropPost_ = false;
+      const double now = qpcMsNow();
+      if (auto* r = trace_.cur()) r->postE = now;
+      recordTimeline(now);
+      return;
+    }
     if (pThrottling) {
       const bool changed = (pThrottling->nFramesToThrottle != lastPostThrottle_ ||
                             pThrottling->nAdditionalFramesToPredict != lastPostPredict_);
@@ -885,6 +908,10 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     double t0 = qpcMsNow();
     std::lock_guard<std::mutex> lk(realMu_);
     real_->PostPresent(pThrottling);
+    if (stallTestS_ > 0.0f && t0 - lastStallTestMs_ >= stallTestS_ * 1000.0) {
+      if (lastStallTestMs_ > 0.0) Sleep(108);
+      lastStallTestMs_ = qpcMsNow();
+    }
     double postMs = qpcMsNow() - t0;
     lastPostMs_ = postMs;
     if (auto* r = trace_.cur()) r->postE = t0 + postMs;
@@ -983,6 +1010,35 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     std::memcpy(proj, proj_, sizeof(proj_));
     return true;
   }
+  // ---- frames waiting in SteamVR's queue (af_queue_drain.h) ----
+  af::QueueDrain drain_;
+  bool dropPost_ = false;
+  double dropMs_ = 0.0;  // Present of the dropped frame until the next one came
+  float stallTestS_ = 0.0f;
+  double lastStallTestMs_ = 0.0;
+  bool drainQueue(const af::DriverConfig& cfg, double t0, double gapMs, bool compositorFrame) {
+    stallTestS_ = cfg.stallTestS;
+    if (!cfg.queueDrain || compositorFrame || cfg.dashboardVisible) {
+      drain_.other();
+      return false;
+    }
+    auto& ipc = af::IpcHub::instance();
+    switch (drain_.step(t0, gapMs)) {
+      case af::QueueDrain::Event::Drop:
+        ipc.log("queue: the app's frames wait in SteamVR's queue (gap %.2f ms, pred %.1f ms)", gapMs,
+                queuedLayers_[0].eye[0].flHmdPosePredictionTimeInSecondsFromNow * 1000.0);
+        return true;
+      case af::QueueDrain::Event::Cleared:
+        ipc.log("queue: empty again (gap %.2f ms) after try %u", gapMs, drain_.tries());
+        return false;
+      case af::QueueDrain::Event::GaveUp:
+        ipc.log("queue: dropping frames does not empty it, no more tries until it was empty by itself");
+        return false;
+      default:
+        return false;
+    }
+  }
+
   // ---- pose_trace (af_pose_trace.h) ----
   af::PoseTrace trace_;
   bool traceDash_ = false;

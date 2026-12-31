@@ -144,6 +144,8 @@ static void applyConfig(DriverConfig& c, const Json& j) {
   num("fg_alpha", c.fgAlpha);
   boolean("verbose_log", c.verboseLog);
   boolean("pose_trace", c.poseTrace);
+  boolean("queue_drain", c.queueDrain);
+  num("stall_test_s", c.stallTestS);
   boolean("fg_off_dashboard", c.fgOffDashboard);
   num("jitter_px", c.jitterPx);
   integer("jitter_phases", c.jitterPhases);
