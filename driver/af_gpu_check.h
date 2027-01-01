@@ -1,6 +1,6 @@
 #pragma once
 // What works on this GPU. SR runs the plain fp16 path ("compat": entryH / botH / headH); the cooperative matrix one
-// ("matrix": entryCM / botCM / headCM) only when the user chose it and it passed (2026-12-31). A driver may report
+// ("matrix": entryCM / botCM / headCM) only when it passed (checked by itself since 2027-01-01). A driver may report
 // VK_KHR_cooperative_matrix and still crash or give wrong results, so nothing is decided from the GPU's name or its reported
 // features alone: af_gpu_check.exe (next to the driver DLL, started by the GUI) runs the paths in child processes and
 // writes the result to %LOCALAPPDATA%\AmplifiedFrames\gpu_check.json. The driver only reads that file. Matrix not verified

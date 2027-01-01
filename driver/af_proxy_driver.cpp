@@ -69,8 +69,9 @@ double qpcMsNow() {
 
 // 2026-12-07: whether pid is vrcompositor.exe (its own frames as layer 0: loading, SteamVR home / dashboard without an
 // app frame). Cached per pid.
+std::unordered_map<uint32_t, bool> g_compositorPids;  // af_pose_trace_test adds its stand-in
 bool isCompositorPid(uint32_t pid) {
-  static std::unordered_map<uint32_t, bool> cache;
+  auto& cache = g_compositorPids;
   if (!pid) return false;
   if (auto it = cache.find(pid); it != cache.end()) return it->second;
   bool comp = false;
@@ -418,9 +419,9 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     // the generated and the real frame both upscaled); the blend modes ignore it.
     const bool fgMode = cfg.mode == "fg";
     // an SR model that failed to load counts as off: FG goes on at the app's resolution (2026-12-29)
-    const bool srMode = cfg.srEnabled && !bridge_.srFailedFor(cfg.srModel) && (fgMode || cfg.mode == "passthrough" || cfg.mode == "copy_passthrough");
+    const bool srOn = cfg.srEnabled && !bridge_.srFailedFor(cfg.srModel) && (fgMode || cfg.mode == "passthrough" || cfg.mode == "copy_passthrough");
     const bool doubleMode = fgMode || cfg.mode == "double_blend" || cfg.mode == "d3d12_blend";
-    const bool useBridge = cfg.enabled && (cfg.mode == "copy_passthrough" || doubleMode || srMode) && !queuedLayers_.empty();
+    const bool useBridge = cfg.enabled && (cfg.mode == "copy_passthrough" || doubleMode || srOn) && !queuedLayers_.empty();
     bool handled = false;
     if (useBridge) {
       diagInCount_++;
@@ -468,6 +469,11 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         g_jitterEyeH.store(eyeH, std::memory_order_relaxed);
       }
     }
+
+    // 2027-01-01 (user report: the dashboard stops working): SteamVR's own pictures (the dashboard, its home) go through as
+    // they are. They come at full size already, larger than the app's, and SR on them took a 3060 Ti 11.5 ms of every
+    // 11.1 ms frame (compatibility path): nothing was left for SteamVR to draw with, down to 10 fps.
+    const bool srMode = srOn && !compositorFrame;
 
     if (dropMs_ > 0.0) {
       ipc.log("queue: the next frame came %.1f ms after the dropped one", t0 - dropMs_);
@@ -550,9 +556,10 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
                          : cfg.mode == "d3d12_blend" ? af::D3D11Bridge::Gen::D3D12Blend
                                                      : af::D3D11Bridge::Gen::D3D11Blend);
           if (fgMode) bridge_.setFgSource(fgCaptureDir(cfg, eyeW, eyeH), cfg.staticRule, cfg.fgBackend);
-          if (srMode) bridge_.setSrSource(cfg.srModel);
+          if (srOn) bridge_.setSrSource(cfg.srModel);
           bridge_.setVkQueue(cfg.vkQueue);
           bridge_.setSrPath(cfg.srPath);
+          if (srOn && compositorFrame) bridge_.preloadSr();  // ready when the app's first frame comes
           if (!compositorFrame && !cfg.dashboardVisible && af::IpcHub::instance().takeSnapshotRequest()) {
             bridge_.requestSnapshot();
           }
@@ -777,7 +784,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         double avgPost = diagPostCount_ ? diagSumPostMs_ / (double)diagPostCount_ : 0.0;
         double avgGap = diagGapCount_ ? diagSumGapMs_ / (double)diagGapCount_ : 0.0;
         ipc.log("DIAG mode=%s%s in=%llu new=%llu appNew=%llu layers=%zu multi=%llu pid1=%u o1=%llu o2=%llu fgOn=%d sw=%d kmFail=%llu d12=%llu d12fb=%llu alpha=%.2f dash=%d s1=%llu syncTo=%llu prevDrop=%llu comp=%llu | dt=%.2f(max %.2f) gap=%.2f(max %.2f) rdy=%.1f(min %.1f max %.1f) rdyCall=%.1f pred=%.1f(%.1f..%.1f) | pre=%.2f(max %.2f) p1=%.2f(max %.2f) midPost=%.2f(max %.2f) p2=%.2f(max %.2f) post=%.2f(max %.2f) | ft=%llu pres=%llu mis=%llu drop=%llu flags=0x%x thr=%u/%u",
-                cfg.mode.c_str(), srMode ? "+sr" : "",
+                cfg.mode.c_str(), srOn ? "+sr" : "",  // as set: SteamVR's own frames (comp=) go without
                 (unsigned long long)diagInCount_, (unsigned long long)diagNewCount_,
                 (unsigned long long)diagAppNewCount_, diagMaxLayers_, (unsigned long long)diagMultiLayerCount_, diagLayer1Pid_,
                 (unsigned long long)diagOut1Count_, (unsigned long long)diagOut2Count_, fgOn_ ? 1 : 0, diagSwitches_,
@@ -865,9 +872,9 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         st.fgTimeMs.store(prevFg > 0.0 ? (prevFg * 0.8 + fgMs * 0.2) : fgMs, std::memory_order_relaxed);
       }
     }
-    if (!srMode) {
+    if (!srOn) {
       st.srTimeMs = 0.0;
-    } else {
+    } else if (!compositorFrame) {
       double srMs = 0.0;
       if (bridge_.lastSrOnlyMs(srMs) && srMs > 0.0 && srMs < 100.0) {
         const double prevSr = st.srTimeMs.load(std::memory_order_relaxed);

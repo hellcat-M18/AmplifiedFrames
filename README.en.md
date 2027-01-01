@@ -56,22 +56,24 @@ While the GUI is running, it replaces SteamVR's global resolution scale with the
 
 There are two ways of computing the upscaling. Choose one with SR Compute Path in the Options tab (restart SteamVR to apply).
 
-- **compatibility** (default): does not use matrix instructions. Works on most GPUs.
+- **compatibility**: does not use matrix instructions. Works on most GPUs.
 - **matrix**: uses matrix instructions (`VK_KHR_cooperative_matrix`). The picture quality is almost the same and it is a little faster. On an RX 7800 XT, upscaling took about 2.1 ms, against about 2.5 ms in compatibility mode (1920×1920 → 2712×2712 per eye, both eyes).
 
-With some combinations of GPU and graphics driver, matrix gives wrong results, seen as black squares in the picture for example. **Choosing matrix therefore starts a check, and the setting changes only when no problem was found** (about 30 seconds, with a progress bar).
+With some combinations of GPU and graphics driver, matrix gives wrong results, seen as black squares in the picture for example. **The first start therefore runs a check, and matrix is used only when no problem was found** (about 30 seconds, with a progress bar). The check runs again by itself when the graphics driver, the GPU or the upscaling in this software changed.
 
-- Close SteamVR before the check.
+- If SteamVR is running during the check, the switch takes effect from the next start of SteamVR. The picture may stutter during the check.
+- If this software is closed before the check is done, it runs again at the next start.
+- If you cancel it, compatibility mode stays on. Choose matrix in the settings to check again.
+- Once you choose compatibility yourself, no check starts by itself.
 - When a problem is found, or matrix is not supported or not faster, compatibility mode stays on.
 - When a problem is found, please let us know with the Report Bug button that is shown.
-- After an update of the graphics driver or this software the setting goes back to compatibility. Choose matrix again to repeat the check.
 - The check is short and can miss a rare problem. If the picture looks wrong, go back to compatibility.
 
 What your GPU supports is shown under GPU Compatibility in the Options tab. It is checked in a few seconds at the first start and after updates. When the GPU does not support a feature, the GUI shows why.
 
 ### Expected GPU support
 
-These are expectations per generation of desktop GPUs. **Only the RX 7800 XT has been tested**; the rest is inferred from the features each GPU supports (such as the Windows reports in the [Vulkan Hardware Database](https://vulkan.gpuinfo.org/)). The default is compatibility on every generation. Whether matrix can be used is decided by the check when you choose it.
+These are expectations per generation of desktop GPUs. **Only the RX 7800 XT has been tested**; the rest is inferred from the features each GPU supports (such as the Windows reports in the [Vulkan Hardware Database](https://vulkan.gpuinfo.org/)). Whether matrix can be used is decided by the check at the first start and after changes; otherwise compatibility is used.
 
 | Expectation | NVIDIA | AMD | Intel |
 |---|---|---|---|

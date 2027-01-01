@@ -823,6 +823,7 @@ bool D3D11Bridge::ingestEyePair(vr::SharedTextureHandle_t leftHandle, vr::Shared
 bool D3D11Bridge::copyRingToOutput(vr::IVRDriverDirectModeComponent* real, vr::SharedTextureHandle_t outHandles[2]) {
   if (!ready_ || !curSlot_ || !curSlot_->hasOutSwap || !real) return false;
   if (curSlot_->sr) return upscaleRingToOutput(real, outHandles);
+  lastWasSr_ = false;
   const int p = curSlot_->parity;
   ID3D11Texture2D* src[2] = {curSlot_->ringTex[0][p].Get(), curSlot_->ringTex[1][p].Get()};
   if (!copyToOutput(real, src, outHandles)) return false;
@@ -1145,23 +1146,29 @@ void D3D11Bridge::releaseSlot(SizeSlot* s) {
   }
 }
 
-bool D3D11Bridge::ensureD3D12Target() {
-  if (stage12State_ != 2) {
-    if (stage12State_ == 0) {
-      if (FAILED(ctx_.As(&ctx4_))) {
-        stage12State_ = 3;
-        return false;
-      }
-      stage12State_ = 1;
-      // ID3D11Device is free-threaded; the immediate context is not used by the init
-      stage12Thread_ = std::thread([this] {
-        const bool ok = stage12_.init(dev_.Get(), [](const char* m) { IpcHub::instance().log("%s", m); });
-        if (!ok) IpcHub::instance().log("D3D11Bridge: D3D12 stage unavailable, the D3D11 blend stands in");
-        stage12State_ = ok ? 2 : 3;
-      });
+bool D3D11Bridge::startStage12() {
+  if (stage12State_ == 0) {
+    if (FAILED(ctx_.As(&ctx4_))) {
+      stage12State_ = 3;
+      return false;
     }
-    return false;  // starting (or failed): the D3D11 blend stands in
+    stage12State_ = 1;
+    // ID3D11Device is free-threaded; the immediate context is not used by the init
+    stage12Thread_ = std::thread([this] {
+      const bool ok = stage12_.init(dev_.Get(), [](const char* m) { IpcHub::instance().log("%s", m); });
+      if (!ok) IpcHub::instance().log("D3D11Bridge: D3D12 stage unavailable, the D3D11 blend stands in");
+      stage12State_ = ok ? 2 : 3;
+    });
   }
+  return stage12State_ == 2;  // else starting (or failed): the D3D11 blend stands in
+}
+
+void D3D11Bridge::preloadSr() {
+  if (!srDir_.empty() && startStage12() && !stage12_.srStarted()) stage12_.startSr(srDir_);
+}
+
+bool D3D11Bridge::ensureD3D12Target() {
+  if (!startStage12()) return false;
   SizeSlot* s = curSlot_;
   if (!s->t12) {
     if (s->t12Failed) return false;

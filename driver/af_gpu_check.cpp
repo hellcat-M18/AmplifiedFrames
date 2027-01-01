@@ -1,7 +1,8 @@
 // af_gpu_check.exe (2026-12-29): finds out what works on each GPU and writes gpu_check.json (af_gpu_check.h).
 //   af_gpu_check [--force] [--matrix] [--out <json>] --spv <kern_vk_spv dir> --model <model.kvk> [--model ...]
-// Without --matrix (each start of the GUI): SR's compat path, a few seconds, nothing when the stored result still fits.
-// With it (the user chose the matrix path): that path too, about 25 s, with lines "PROGRESS <0..1>" on stdout.
+// Without --matrix (each start of the GUI): SR's compat path, a few seconds, nothing when the stored result still fits. Says
+// "<GPU>: matrix path to be verified" when there is no result for this GPU, driver, shaders and models: the GUI then checks it.
+// With it (the GUI's popup): that path too, about 25 s, with lines "PROGRESS <0..1>" on stdout.
 // Exit code: 0 = the file is up to date, 1 = failed (nothing usable written), 3 = another check is running.
 //
 // Each trial is a child process (--child compat|matrix|soak), so that a crash or a hang in the graphics driver ends only
@@ -594,6 +595,7 @@ int check(const Args& a) {
       done++;
       printf("%s: matrix %s%s%s\n", e.name.c_str(), e.matrix.c_str(), e.matrixReason.empty() ? "" : " - ", e.matrixReason.c_str());
     }
+    if (!a.matrix && (isCard(p) || !cards) && e.matrix.empty()) printf("%s: matrix path to be verified\n", e.name.c_str());
     now.push_back(e);
   }
   vkDestroyInstance(inst, nullptr);

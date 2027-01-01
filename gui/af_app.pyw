@@ -37,7 +37,7 @@ import bug_report
 import i18n
 from i18n import N_, tr
 
-APP_VERSION = "0.1.0-pre5"  # the next release; shown in bug reports
+APP_VERSION = "0.1.0-pre6"  # the next release; shown in bug reports
 
 # ---------------------------------------------------------------------------
 # Paths & IPC constants (shared with the driver, driver/af_ipc.cpp)
@@ -89,7 +89,7 @@ def installed_models(labels: dict[str, str], subdir: str, probe: str) -> list[st
 
 
 # ---------------------------------------------------------------------------
-# GPU check (driver/af_gpu_check.h): what works on this GPU; the matrix path only when the user chooses it
+# GPU check (driver/af_gpu_check.h): what works on this GPU; the matrix path only when SrVerifyDialog found no problem
 # ---------------------------------------------------------------------------
 def gpu_check_command(cfg: dict) -> list[str]:
     """af_gpu_check.exe with its files; [] when something is missing."""
@@ -105,6 +105,7 @@ def gpu_check_command(cfg: dict) -> list[str]:
 
 
 GPU_CHECK_MISSING = "af_gpu_check.exe or the SR models are missing"
+MATRIX_DUE = ": matrix path to be verified"  # af_gpu_check: first start, or another GPU, graphics driver or SR version
 
 
 def run_gpu_check(cfg: dict, force: bool = False) -> tuple[int, str]:
@@ -1164,15 +1165,15 @@ class DashboardWatcher(threading.Thread):
 # Main window
 # ---------------------------------------------------------------------------
 class SrVerifyDialog(ctk.CTkToplevel):
-    """Popup for choosing the matrix path: runs the check with a progress bar, then says what it found and switches the
-    setting only when all is well. Closing it early ends the check and changes nothing."""
+    """Popup for the matrix path, when the user chooses it or by itself (auto: first start, or something changed): runs the
+    check with a progress bar, then says what it found and switches the setting only when all is well. Closing it early ends
+    the check and changes nothing."""
     W, H = 460, 230
 
-    def __init__(self, app: "AmplifiedFramesWindow"):
+    def __init__(self, app: "AmplifiedFramesWindow", auto: bool = False):
         super().__init__(app, fg_color=PALETTE["bg_canvas"])
-        self.app = app
+        self.app, self.auto = app, auto
         self.check: MatrixCheck | None = None
-        self._ticks = 0
         self.title(tr("Matrix Path Check"))
         self.resizable(False, False)
         self.transient(app)
@@ -1202,16 +1203,15 @@ class SrVerifyDialog(ctk.CTkToplevel):
         self.lbl_pct.grid(row=0, column=1, padx=(8, 0))
         self.buttons = ctk.CTkFrame(self, fg_color="transparent")
         self.buttons.grid(row=3, column=0, sticky="e", padx=20, pady=16)
-        if _is_process_running("vrserver.exe"):
-            self._steamvr_running()
-        else:
-            self.lbl_title.configure(text=tr("Checking the matrix path..."))
-            self.lbl_text.configure(text=tr("Checking whether it works correctly on this GPU. This takes about 30 seconds. Please do not start SteamVR until it is done."))
-            self._progress(0.0)
-            self._set_buttons((tr("Cancel"), self.close))
-            q = app.msg_q
-            self.check = MatrixCheck(app.cfg, lambda p: q.put(("SR_VERIFY", self, p)),
-                                     lambda code, out: q.put(("SR_VERIFY", self, (code, out))))
+        self.lbl_title.configure(text=tr("Checking the matrix path..."))
+        self.lbl_text.configure(text=tr("Checking whether a faster way of upscaling works correctly on this GPU (at the first start and after updates). This takes about 30 seconds. In VR, the picture may stutter until it is done.")
+                                if auto else
+                                tr("Checking whether it works correctly on this GPU. This takes about 30 seconds. In VR, the picture may stutter until it is done."))
+        self._progress(0.0)
+        self._set_buttons((tr("Cancel"), self.close))
+        q = app.msg_q
+        self.check = MatrixCheck(app.cfg, lambda p: q.put(("SR_VERIFY", self, p)),
+                                 lambda code, out: q.put(("SR_VERIFY", self, (code, out))))
         self.after(50, self._take_focus)
 
     def _take_focus(self):
@@ -1244,20 +1244,13 @@ class SrVerifyDialog(ctk.CTkToplevel):
         self.lbl_text.configure(text=text)
         self._set_buttons((tr("Close"), self.close), *buttons)
 
-    def _steamvr_running(self):
-        self._finish(tr("SteamVR is running"),
-                     tr("Please close SteamVR, then choose matrix again. While SteamVR is running, the check can miss problems."))
-
     def on_message(self, m):
         if isinstance(m, float):
             self._progress(m)
-            self._ticks += 1
-            if self._ticks % 10 == 0 and _is_process_running("vrserver.exe"):  # about once a second
-                self.check.cancel()
-                self.check = None
-                self._steamvr_running()
             return
         self.check = None
+        self.app.cfg.pop("sr_check_pending", None)
+        save_config(self.app.cfg)
         code, out = m
         for ln in out.splitlines():
             self.app._append_log(f"[GPU check] {ln}")
@@ -1272,6 +1265,8 @@ class SrVerifyDialog(ctk.CTkToplevel):
             self.app.var_sr_path.set("matrix")
             self.app._on_setting_changed()
             self._finish(tr("No problems found"),
+                         tr("Switched to the matrix path. Please restart SteamVR to use it. Until then, upscaling runs in compatibility mode.")
+                         if _is_process_running("vrserver.exe") else
                          tr("Switched to the matrix path. It is used from the next start of SteamVR."))
         elif bad or not gpus:
             details = "\n".join(f"{g.get('name', 'GPU')}: {MATRIX_STATES[g['matrix']]} ({g.get('matrix_reason', '')})" for g in bad) or problem
@@ -2128,6 +2123,12 @@ class AmplifiedFramesWindow(ctk.CTk):
             self._send_to_driver(self.cfg)
         if ": checking" in out and _is_process_running("vrserver.exe"):
             self._append_log("[GPU check] The driver uses the new result from the next start of SteamVR.")
+        # the matrix path by itself, also while SteamVR is running; whoever chose compatibility keeps it
+        if (code == 0 and not self._sr_verify and self.cfg.get("sr_path") != "matrix" and not self.cfg.get("sr_path_manual")
+                and (MATRIX_DUE in out or self.cfg.get("sr_check_pending"))):
+            self._append_log("[GPU check] Verifying the matrix path.")
+            self._sr_verify = SrVerifyDialog(self, auto=True)
+            self._show_gpu_check()
 
     def _show_gpu_check(self, problem: str = ""):
         gpus = load_gpu_check()
@@ -2135,7 +2136,7 @@ class AmplifiedFramesWindow(ctk.CTk):
             txt = tr("Checking this GPU...")
         else:
             txt = "\n\n".join(describe_gpu(g, tr) for g in gpus) or tr("Not checked yet.")
-            if self._sr_reverify:
+            if self._sr_reverify and not self._sr_verify:
                 txt += "\n" + tr("The graphics driver or this app was updated, so the SR Compute Path is back to compatibility. Choose matrix again to verify it.")
             if problem:
                 txt += "\n" + tr("The check failed: {problem}", problem=problem)
@@ -2153,6 +2154,9 @@ class AmplifiedFramesWindow(ctk.CTk):
     def _on_sr_path_chosen(self, choice: str):
         """compatibility at once; matrix only after SrVerifyDialog found it to work on this GPU."""
         self._sr_reverify = False
+        self.cfg["sr_path_manual"] = SR_PATH_LABELS[choice] == "compat"  # no check by itself then
+        self.cfg.pop("sr_check_pending", None)
+        save_config(self.cfg)
         if SR_PATH_LABELS[choice] == "matrix" and self.cfg.get("sr_path") != "matrix":
             self.var_sr_path.set("compatibility")
             self._sr_verify = SrVerifyDialog(self)
@@ -2433,6 +2437,9 @@ class AmplifiedFramesWindow(ctk.CTk):
 
     def _on_close(self):
         if self._sr_verify:
+            if self._sr_verify.auto and self._sr_verify.check:  # not the user's Cancel, often SteamVR's end: again at the next start
+                self.cfg["sr_check_pending"] = True
+                save_config(self.cfg)
             self._sr_verify.close()
         if _HUD_TEX_DLL is not None:
             try:
@@ -2522,15 +2529,17 @@ def _run_report(app: AmplifiedFramesWindow):
 
 @contextlib.contextmanager
 def _own_folder():
-    """The checks use an empty data folder: default settings, and nothing is written to the user's."""
-    global AF_DIR, CONFIG_PATH, GPU_CHECK_PATH
-    real = AF_DIR, CONFIG_PATH, GPU_CHECK_PATH
+    """The checks use an empty data folder: default settings, and nothing is written to the user's. They never talk to
+    SteamVR either: openvr.init starts it when it is not running, and the app writes its settings."""
+    global AF_DIR, CONFIG_PATH, GPU_CHECK_PATH, _is_steamvr_running
+    real = AF_DIR, CONFIG_PATH, GPU_CHECK_PATH, _is_steamvr_running
+    _is_steamvr_running = lambda: False
     with tempfile.TemporaryDirectory() as tmp:
         AF_DIR, CONFIG_PATH, GPU_CHECK_PATH = Path(tmp), Path(tmp) / "config.json", Path(tmp) / "gpu_check.json"
         try:
             yield Path(tmp)
         finally:
-            AF_DIR, CONFIG_PATH, GPU_CHECK_PATH = real
+            AF_DIR, CONFIG_PATH, GPU_CHECK_PATH, _is_steamvr_running = real
 
 
 @contextlib.contextmanager
@@ -2611,6 +2620,19 @@ def run_screenshots(out_dir: Path) -> int:
                     _save_hwnd_png(ctypes.windll.user32.GetParent(dlg.winfo_id()), out / f"matrix_{state or 'running'}.png")
                     dlg.close()
                 app.cfg["sr_path"] = "compat"
+                real, globals()["_is_process_running"] = _is_process_running, lambda name: True
+                dlg = play("ok")
+                _pump(app, 0.3)
+                _save_hwnd_png(ctypes.windll.user32.GetParent(dlg.winfo_id()), out / "matrix_ok_steamvr.png")
+                dlg.close()
+                globals()["_is_process_running"] = real
+                app.cfg["sr_path"] = "compat"
+                app._on_gpu_check_done(0, "Sample GPU" + MATRIX_DUE)
+                app._sr_verify.on_message(0.42)
+                _pump(app, 0.3)
+                _save_hwnd_png(ctypes.windll.user32.GetParent(app._sr_verify.winfo_id()), out / "matrix_auto.png")
+                app._sr_verify.close()
+                app.cfg["sr_path"] = "compat"
                 app._sync_ui_from_config()
             app._select_tab("Report")
             for box, text in ((app.txt_report_problem, "SR を有効にすると、ときどき市松模様の黒い四角が出る。"),
@@ -2625,6 +2647,71 @@ def run_screenshots(out_dir: Path) -> int:
         app._on_close()
     print(f"SCREENSHOTS OK: {out_dir}")
     return 0
+
+
+def _selftest_auto_matrix(app: AmplifiedFramesWindow, play, saved):
+    """The check that starts by itself: when it does, and that it leaves the user's choice alone."""
+    global _is_process_running
+    due = "Sample GPU: checking\nSample GPU" + MATRIX_DUE
+
+    def finish(state: str):
+        play.store(state)
+        app._sr_verify.on_message((0, "Sample GPU: matrix " + state))
+
+    # first start or something changed: at once, once, and matrix when all is well; the same while SteamVR is running
+    for steamvr in (False, True):
+        _is_process_running = lambda name: steamvr  # _sample_matrix_checks puts the real one back
+        play.store("")  # another graphics driver
+        app._on_gpu_check_done(0, due)
+        dlg = app._sr_verify
+        assert dlg.auto and dlg.check and "first start" in dlg.lbl_text.cget("text") and saved("sr_path") == "compat"
+        for _ in range(12):
+            dlg.on_message(0.5)
+        app._on_gpu_check_done(0, due)
+        assert app._sr_verify is dlg and not dlg.check.cancelled
+        finish("ok")
+        assert saved("sr_path") == "matrix" and ("restart SteamVR" in dlg.lbl_text.cget("text")) == steamvr
+        dlg.close()
+        # nothing to check: the stored result fits
+        app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix ok)")
+        assert app._sr_verify is None and saved("sr_path") == "matrix"
+        app.var_sr_path.set("compatibility")  # as the menu does
+        app._on_sr_path_chosen("compatibility")
+        assert saved("sr_path") == "compat"
+        play("ok").close()
+        assert saved("sr_path") == "matrix"
+    _is_process_running = lambda name: False
+    # the app ends during the check (with SteamVR, for example): again at the next start, until there is a result
+    play.store("")
+    app._on_gpu_check_done(0, due)
+    check, ended, real = app._sr_verify.check, [], (app.destroy, app.stop_ev)
+    app.destroy, app.stop_ev = lambda: ended.append(1), threading.Event()
+    try:
+        app.msg_q.put(("STEAMVR_QUIT", None, True))
+        app._poll_queue()
+    finally:
+        app.destroy, app.stop_ev = real
+    assert ended and check.cancelled and app._sr_verify is None and saved("sr_check_pending")
+    app.after(100, app._poll_queue)
+    play.store("failed", "the check did not finish")
+    app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
+    assert app._sr_verify
+    finish("wrong")
+    assert saved("sr_path") == "compat" and "sr_check_pending" not in load_config()
+    app._sr_verify.close()
+    # cancelled by the user: not again by itself
+    play.store("")
+    app._on_gpu_check_done(0, due)
+    app._sr_verify.close()
+    play.store("failed", "the check did not finish")
+    app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
+    assert app._sr_verify is None
+    # compatibility chosen by the user stays; choosing matrix lifts that
+    app._on_sr_path_chosen("compatibility")
+    app._on_gpu_check_done(0, due)
+    assert app._sr_verify is None and saved("sr_path_manual") and saved("sr_path") == "compat"
+    play("ok").close()
+    assert not saved("sr_path_manual") and saved("sr_path") == "matrix"
 
 
 def run_selftest() -> int:
@@ -2670,6 +2757,7 @@ def run_selftest() -> int:
             play.store("")  # another graphics driver
             app._on_gpu_check_done(0, "checking")
             assert saved("sr_path") == "compat" and "updated" in app.lbl_gpu_check.cget("text")
+            _selftest_auto_matrix(app, play, saved)
         bug_report.selftest(tmp)  # leaves the synthetic logs
         app._on_report_bug()
         app._on_report_create()

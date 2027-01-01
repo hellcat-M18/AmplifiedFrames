@@ -29,6 +29,11 @@
 //   the hidden area black (an oval, off the middle, about a tenth of the picture). Every picture handed to VD is compared
 //   with the scene at the pose it is handed over with, in the visible part. --ham: the mesh the headset offers (0 none,
 //   1 as the app draws it, 2 upside down), --turn: how fast the head moves
+//
+//   af_pose_trace_test <dir> --home [--sec 16] [--fg] [--size 1024]
+//   (2027-01-01, a user report: the dashboard stops working): SteamVR's own pictures (the dashboard, its home) come in turns
+//   with the app's, SR on. They must reach VD as they are, without SR's GPU time, and SR must be there for the app at once.
+//   --size: the recommended eye size; the app draws at 0.87 of it, SteamVR at 1.33 of it, as in the report
 #include "../af_proxy_driver.cpp"
 
 #include <timeapi.h>
@@ -452,6 +457,111 @@ int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool 
   printf(ok ? "TOGGLE OK\n" : "TOGGLE FAILED\n");
   return ok ? 0 : 1;
 }
+
+int runHome(const char* dir, double sec, bool fg, af::DriverConfig cfg) {
+  auto& ipc = af::IpcHub::instance();
+  FakeVd vd;
+  makeDevice(vd.dev, vd.ctx);
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  makeDevice(dev, ctx);
+  auto proxy = std::make_unique<ProxyDirectModeComponent>(&vd);
+  constexpr int kPics = 6;
+  constexpr uint32_t kPid[2] = {4242, 4343};  // the app, SteamVR
+  g_compositorPids[kPid[1]] = true;
+  const UINT rec = kSize, size[2] = {(UINT)(rec * 0.87f) & ~3u, (UINT)(rec * 1.33f) & ~3u};
+  World world;
+  for (auto& v : world.px) v = (uint8_t)(100 + v * 120 / 255);
+  std::vector<uint32_t> pics[2][kPics];
+  M3 heads[kPics];
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2][2];
+  ComPtr<ID3D11Texture2D> eyeTex[2][2];
+  for (int k = 0; k < 2; k++) {
+    kSize = size[k];
+    for (int i = 0; i < kPics; i++) {
+      heads[i] = headAt(i * 22.0);
+      pics[k][i].resize((size_t)kSize * kSize);
+      world.draw(heads[i], pics[k][i]);
+    }
+    IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+    for (int e = 0; e < 2; e++) {
+      proxy->CreateSwapTextureSet(kPid[k], &sd, &eye[k][e]);
+      hr(dev->OpenSharedResource((HANDLE)(uintptr_t)eye[k][e].rSharedTextureHandles[0], IID_PPV_ARGS(&eyeTex[k][e])), "eye texture");
+    }
+  }
+  kSize = rec;
+  HANDLE hSync = nullptr;
+  auto sync = makeShared(dev.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, hSync);
+  ComPtr<IDXGIKeyedMutex> km;
+  hr(sync.As(&km), "sync mutex");
+
+  uint32_t shots[2] = {}, changed = 0, dark = 0, otherSize = 0;
+  vd.check = true;
+  vd.onShot = [&](const FakeVd::Shot& s, const uint8_t* px, UINT pitch) {
+    const int k = s.w == size[1];
+    shots[k]++;
+    if (!k && s.w != rec) otherSize++;
+    int pic = -1;
+    for (int i = 0; i < kPics; i++)
+      if (std::memcmp(&s.pose.m[0][0], &heads[i].m[0][0], 3 * sizeof(float)) == 0) pic = i;
+    bool diff = pic < 0, black = false;
+    for (UINT y = 0; y < s.h; y += 3)
+      for (UINT x = 0; x < s.w; x++) {
+        const uint8_t* p = px + (size_t)y * pitch + x * 4;
+        black |= p[1] < 60;
+        if (k && pic >= 0) diff |= (std::memcmp(p, &pics[1][pic][(size_t)y * s.w + x], 3) != 0);
+      }
+    changed += k && diff;
+    dark += black;
+  };
+  const double t0 = qpcMsNow();
+  g_t0 = t0;
+  uint32_t n[2] = {}, srRan[2] = {}, noSrAtStart = 0;
+  std::vector<double> ms[2];
+  for (int f = 0; qpcMsNow() - t0 < sec * 1000.0; f++) {
+    const double t = qpcMsNow() - t0;
+    const int k = t < 4000.0 || (int)((t - 4000.0) / 1500.0) % 2;  // SteamVR's home first, then in turns
+    if (cfg.dashboardVisible != (k && t >= 4000.0)) {
+      cfg.dashboardVisible = !cfg.dashboardVisible;
+      ipc.setConfigForTest(cfg, dir);
+    }
+    const int i = f % kPics;
+    hr(km->AcquireSync(0, 1000), "sync");
+    for (auto& x : eyeTex[k]) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[k][i].data(), size[k] * 4, 0);
+    km->ReleaseSync(0);
+    ctx->Flush();
+    IVRDriverDirectModeComponent::SubmitLayerPerEye_t l[2] = {};
+    for (int e = 0; e < 2; e++) {
+      l[e].hTexture = eye[k][e].rSharedTextureHandles[0];
+      l[e].bounds = {0.0f, 0.0f, 1.0f, 1.0f};
+      for (int r = 0; r < 3; r++)
+        for (int j = 0; j < 3; j++) l[e].mHmdPose.m[r][j] = heads[i].m[r][j];
+      l[e].flHmdPosePredictionTimeInSecondsFromNow = 0.025f;
+    }
+    proxy->SubmitLayer(l);
+    const double p0 = qpcMsNow();
+    proxy->Present((SharedTextureHandle_t)hSync);
+    ms[k].push_back(qpcMsNow() - p0);
+    proxy->PostPresent(nullptr);
+    n[k]++;
+    const bool ran = proxy->srRanForTest();
+    srRan[k] += ran;
+    noSrAtStart += !k && !ran && !srRan[0];
+    if (fg && !k) Sleep(8);
+  }
+  for (int i = 0; i < 8; i++) vd.look(vd.shot[vd.shotIdx++ % 8]);
+  vd.check = false;
+  proxy.reset();
+  for (auto& v : ms) std::sort(v.begin(), v.end());
+  auto mid = [](const std::vector<double>& v) { return v.empty() ? 0.0 : v[v.size() / 2]; };
+  printf("home: app %u frames, SR ran in %u (%u without it at the start), Present %.2f ms | SteamVR %u frames, SR ran in %u, Present %.2f ms\n",
+         n[0], srRan[0], noSrAtStart, mid(ms[0]), n[1], srRan[1], mid(ms[1]));
+  printf("home: pictures looked at: app %u (%u not at the recommended size), SteamVR %u (%u changed), %u dark, %u syncs missed\n",
+         shots[0], otherSize, shots[1], changed, dark, vd.syncMissed);
+  const bool ok = n[0] > 20 && n[1] > 20 && shots[1] && !srRan[1] && srRan[0] * 10 > n[0] * 9 && noSrAtStart < 10 && !changed && !dark && !otherSize;
+  printf(ok ? "HOME OK\n" : "HOME FAILED\n");
+  return ok ? 0 : 1;
+}
 }  // namespace
 
 namespace {
@@ -757,7 +867,7 @@ int main(int argc, char** argv) {
   }
   double sec = 12.0;
   int opens = 1;
-  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, nosr = false, timing = false;
+  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, home = false, nosr = false, timing = false;
   float scale = 1.0f, turn = 1.0f;
   int load = 0;
   uint32_t extra = 0;
@@ -775,6 +885,7 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--timing") timing = true;
     else if (std::string(argv[i]) == "--extra" && i + 1 < argc) extra = (uint32_t)atoi(argv[++i]);
     else if (std::string(argv[i]) == "--edge") edge = true;
+    else if (std::string(argv[i]) == "--home") home = true;
     else if (std::string(argv[i]) == "--nosr") nosr = true;
     else if (std::string(argv[i]) == "--ham" && i + 1 < argc) g_ham = atoi(argv[++i]);
     else if (std::string(argv[i]) == "--turn" && i + 1 < argc) turn = (float)atof(argv[++i]);
@@ -812,6 +923,13 @@ int main(int argc, char** argv) {
     cfg.srEnabled = !nosr;
     ipc.setConfigForTest(cfg, argv[1]);
     return runEdge(argv[1], sec, fg, turn, cfg);
+  }
+  if (home) {
+    cfg.mode = fg ? "fg" : "passthrough";
+    cfg.poseTrace = false;
+    cfg.srEnabled = true;
+    ipc.setConfigForTest(cfg, argv[1]);
+    return runHome(argv[1], sec, fg, cfg);
   }
   if (toggle) {
     cfg.mode = fg ? "fg" : "passthrough";

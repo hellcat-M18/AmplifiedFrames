@@ -157,6 +157,8 @@ class D3D11Bridge {
   }
   /** sr: exported SR model directory/name loaded by NativeSrEngine on its worker thread. */
   void setSrSource(const std::string& srDir) { srDir_ = srDir; }
+  /** Loads the SR engine (on its own thread) without a frame for it yet. */
+  void preloadSr();
   void setVkQueue(const std::string& q) { stage12_.setVkQueue(q); }
   void setSrPath(const std::string& p) { stage12_.setSrPath(p); }
   bool srFailedFor(const std::string& model) const { return stage12_.srFailedFor(model); }
@@ -253,6 +255,7 @@ class D3D11Bridge {
   OpenedTex* openSharedOn(ID3D11Device* dev, std::unordered_map<vr::SharedTextureHandle_t, OpenedTex>& cache,
                           vr::SharedTextureHandle_t h, uint32_t flags);
   OpenedTex* getOrOpen(vr::SharedTextureHandle_t h, uint32_t flags);
+  bool startStage12();
   bool ensureD3D12Target();
   bool blendOnD3D12();
   void releaseSlot(SizeSlot* s);

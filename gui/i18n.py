@@ -98,15 +98,16 @@ JA = {
     # the popup for the matrix path
     "Matrix Path Check": "行列命令（matrix）の検証",
     "Checking the matrix path...": "検証中…",
-    "Checking whether it works correctly on this GPU. This takes about 30 seconds. Please do not start SteamVR until it is done.":
-        "この GPU で行列命令が正しく動くか確かめています（約 30 秒）。\n終わるまで SteamVR は起動しないでください。",
+    "Checking whether it works correctly on this GPU. This takes about 30 seconds. In VR, the picture may stutter until it is done.":
+        "この GPU で行列命令が正しく動くか確かめています（約 30 秒）。\nVR の使用中は、終わるまで映像がカクつくことがあります。",
+    "Checking whether a faster way of upscaling works correctly on this GPU (at the first start and after updates). This takes about 30 seconds. In VR, the picture may stutter until it is done.":
+        "この GPU で、アップスケールの速い計算方法（行列命令）が\n正しく動くか確かめています（約 30 秒）。\n初回と、ドライバなどの更新後に行います。\nVR の使用中は、終わるまで映像がカクつくことがあります。",
     "Cancel": "中止",
     "Close": "閉じる",
-    "SteamVR is running": "SteamVR が起動しています",
-    "Please close SteamVR, then choose matrix again. While SteamVR is running, the check can miss problems.":
-        "SteamVR を終了してから、もう一度 matrix を選んでください。\nSteamVR の起動中は、異常を見逃すことがあります。",
     "Upscaling stays in compatibility mode.": "アップスケールは互換モードのまま使えます。",
     "No problems found": "問題ありませんでした",
+    "Switched to the matrix path. Please restart SteamVR to use it. Until then, upscaling runs in compatibility mode.":
+        "matrix に切り替えました。\n使うには、SteamVR を再起動してください。\n再起動するまでは、互換モードで動きます。",
     "Switched to the matrix path. It is used from the next start of SteamVR.":
         "matrix に切り替えました。\n次に SteamVR を起動したときから使われます。",
     "Problem found": "異常が見つかりました",
