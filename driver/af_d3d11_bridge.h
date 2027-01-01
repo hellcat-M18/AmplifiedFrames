@@ -198,6 +198,20 @@ class D3D11Bridge {
   void setOutputTap(std::function<void(ID3D11Texture2D* left, uint32_t index)> f) { outputTap_ = std::move(f); }
   /** Index in the own sync ring that the last successful prepareOwnSync returned. */
   uint32_t lastOwnSyncIndex() const { return (uint32_t)((ownSyncNext_ + kOwnSyncCount - 1) % kOwnSyncCount); }
+  /** pose_trace: another layer's texture on our device; null when it cannot be read without its own mutex. */
+  ID3D11Texture2D* layerTexture(vr::SharedTextureHandle_t h, uint32_t flags) {
+    OpenedTex* t = getOrOpen(h, flags);
+    return t && !t->km ? t->tex.Get() : nullptr;
+  }
+  /** 2027-01-02: a layer of overlays drawn over every output from now on (after FG and SR), until setOverlays is called
+   *  again. fmt: as the swap set was made; map[e]: output texture uv -> this layer's uv (scale x y, offset x y). */
+  struct Overlay {
+    vr::SharedTextureHandle_t h[2] = {};
+    uint32_t flags = 0, fmt = 0;
+    float map[2][4] = {{1, 1, 0, 0}, {1, 1, 0, 0}};
+  };
+  /** False, with the reason in why: they cannot be drawn into the current slot's outputs, and nothing will be. n = 0: off. */
+  bool setOverlays(const Overlay* o, size_t n, const char** why = nullptr);
   ID3D11Device* device() const { return dev_.Get(); }
   ID3D11DeviceContext* context() const { return ctx_.Get(); }
   uint32_t width() const;
@@ -210,6 +224,8 @@ class D3D11Bridge {
   struct OpenedTex {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<IDXGIKeyedMutex> km;
+    ComPtr<ID3D11ShaderResourceView> srv;  // setOverlays: an overlay layer's texture
+    ComPtr<ID3D11RenderTargetView> rtv;    // setOverlays: one of our outputs
   };
   struct SizeSlot {
     uint32_t w = 0, h = 0, outW = 0, outH = 0, fmt = 0, samples = 1, pid = 0;
@@ -272,6 +288,8 @@ class D3D11Bridge {
   /** Copies src[e] into the next output swap textures. */
   bool copyToOutput(vr::IVRDriverDirectModeComponent* real, ID3D11Texture2D* const src[2],
                     vr::SharedTextureHandle_t outHandles[2]);
+  bool createOverlayResources();
+  bool drawOverlays(int eye, OpenedTex* dst);
   void saveSnapshotPair(ID3D11Texture2D* inTex, ID3D11Texture2D* outTex, const char* tag);
   void waitGpu();
   void runWarp(const Warp& w, ID3D11ShaderResourceView* const src[2], ID3D11ShaderResourceView* const cur[2]);
@@ -339,6 +357,18 @@ class D3D11Bridge {
   bool lastWasSr_ = false;
   bool snapshotPending_ = false;
   std::function<void(ID3D11Texture2D*, uint32_t)> outputTap_;
+
+  struct OverlayDraw {
+    OpenedTex* tex[2];
+    float map[2][4];
+  };
+  std::vector<OverlayDraw> overlays_;
+  int ovlState_ = 0;  // 0 not made, 1 ready, -1 failed
+  ComPtr<ID3D11VertexShader> vsOverlay_;
+  ComPtr<ID3D11PixelShader> psOverlay_;
+  ComPtr<ID3D11Buffer> cbOverlay_;
+  ComPtr<ID3D11BlendState> bsOverlay_;
+  ComPtr<ID3D11RasterizerState> rsOverlay_;
 
   std::unordered_map<vr::SharedTextureHandle_t, OpenedTex> cache_;
 

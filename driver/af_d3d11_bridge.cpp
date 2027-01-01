@@ -85,6 +85,47 @@ void main(uint3 g : SV_DispatchThreadID) {
 }
 )";
 
+// 2027-01-02: overlays (SteamVR's layer 1) over our output. SteamVR clears that layer to transparent black and draws into
+// an sRGB target, so its colours are premultiplied by alpha in linear light: out = overlay + (1 - a) * app, through sRGB
+// views on both sides. The layer may have another size than the output (2912 against 2688 in the recordings):
+// Catmull-Rom, which gives back the very texel where the sizes agree. Pixels without an overlay are not written.
+const char* kOverlayHLSL = R"(
+cbuffer C : register(b0) { float4 map; float2 size; float2 pad; };
+Texture2D<float4> ovT : register(t0);
+SamplerState samp : register(s0);
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+  V o;
+  o.uv = float2((id << 1) & 2, id & 2);
+  o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+  return o;
+}
+float4 ps(V i) : SV_Target {
+  float2 uv = i.uv * map.xy + map.zw;
+  if (any(uv < 0.0) || any(uv > 1.0)) discard;
+  float2 p = uv * size, c = floor(p - 0.5) + 0.5, f = p - c;
+  float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+  float2 w12 = w1 + w2, t0 = (c - 1.0) / size, t3 = (c + 2.0) / size, t12 = (c + w2 / w12) / size;
+  float4 s = ovT.SampleLevel(samp, t12, 0);
+  [branch] if (all(s == 0.0)) { discard; return 0; }  // the four texels around it are empty: most of the view
+  s *= w12.x * w12.y;
+  s += ovT.SampleLevel(samp, float2(t12.x, t0.y), 0) * w12.x * w0.y + ovT.SampleLevel(samp, float2(t12.x, t3.y), 0) * w12.x * w3.y;
+  s += ovT.SampleLevel(samp, float2(t0.x, t12.y), 0) * w0.x * w12.y + ovT.SampleLevel(samp, float2(t3.x, t12.y), 0) * w3.x * w12.y;
+  s += ovT.SampleLevel(samp, float2(t0.x, t0.y), 0) * w0.x * w0.y + ovT.SampleLevel(samp, float2(t3.x, t0.y), 0) * w3.x * w0.y;
+  s += ovT.SampleLevel(samp, float2(t0.x, t3.y), 0) * w0.x * w3.y + ovT.SampleLevel(samp, float2(t3.x, t3.y), 0) * w3.x * w3.y;
+  s = saturate(s);
+  if (all(s == 0.0)) discard;
+  return s;
+}
+)";
+
+struct alignas(16) OverlayCB {
+  float map[4];
+  float size[2];
+  float pad[2];
+};
+
 struct alignas(16) WarpCB {
   uint32_t w, h, pad0, pad1;
   float proj[4];
@@ -204,6 +245,13 @@ void D3D11Bridge::shutdown() {
   csWarp_.Reset();
   cbWarp_.Reset();
   sampLinear_.Reset();
+  overlays_.clear();
+  ovlState_ = 0;
+  vsOverlay_.Reset();
+  psOverlay_.Reset();
+  cbOverlay_.Reset();
+  bsOverlay_.Reset();
+  rsOverlay_.Reset();
   for (auto& r : prof_) r = ProfRec{};
   profCur_ = nullptr;
   profOk_ = false;
@@ -294,7 +342,129 @@ D3D11Bridge::OpenedTex* D3D11Bridge::getOrOpen(vr::SharedTextureHandle_t h, uint
   return openSharedOn(dev_.Get(), cache_, h, flags);
 }
 
+bool D3D11Bridge::createOverlayResources() {
+  auto compile = [](const char* entry, const char* profile, ComPtr<ID3DBlob>& code) {
+    ComPtr<ID3DBlob> err;
+    if (SUCCEEDED(D3DCompile(kOverlayHLSL, strlen(kOverlayHLSL), "af_overlay.hlsl", nullptr, nullptr, entry, profile,
+                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
+      return true;
+    IpcHub::instance().log("D3D11Bridge: D3DCompile af_overlay.hlsl %s failed: %s", entry,
+                           err ? (const char*)err->GetBufferPointer() : "?");
+    return false;
+  };
+  ComPtr<ID3DBlob> vs, ps;
+  if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps)) return false;
+  D3D11_BUFFER_DESC bd{};
+  bd.ByteWidth = sizeof(OverlayCB);
+  bd.Usage = D3D11_USAGE_DEFAULT;
+  bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  D3D11_BLEND_DESC bl{};
+  auto& t = bl.RenderTarget[0];
+  t.BlendEnable = TRUE;
+  t.SrcBlend = t.SrcBlendAlpha = D3D11_BLEND_ONE;
+  t.DestBlend = t.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+  t.BlendOp = t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+  t.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+  D3D11_RASTERIZER_DESC rd{};
+  rd.FillMode = D3D11_FILL_SOLID;
+  rd.CullMode = D3D11_CULL_NONE;
+  rd.DepthClipEnable = TRUE;
+  return SUCCEEDED(dev_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vsOverlay_)) &&
+         SUCCEEDED(dev_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &psOverlay_)) &&
+         SUCCEEDED(dev_->CreateBuffer(&bd, nullptr, &cbOverlay_)) && SUCCEEDED(dev_->CreateBlendState(&bl, &bsOverlay_)) &&
+         SUCCEEDED(dev_->CreateRasterizerState(&rd, &rsOverlay_));
+}
+
+bool D3D11Bridge::setOverlays(const Overlay* o, size_t n, const char** why) {
+  overlays_.clear();
+  auto no = [&](const char* w) {
+    overlays_.clear();
+    if (why) *why = w;
+    return false;
+  };
+  if (!n) return true;
+  if (!ready_ || !curSlot_ || !curSlot_->hasOutSwap) return no("no output");
+  if (!ovlState_) ovlState_ = createOverlayResources() ? 1 : -1;
+  if (ovlState_ < 0) return no("no shader");
+  auto srgb = [](uint32_t f) { return f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; };
+  if (!srgb(curSlot_->fmt)) return no("the app's format is not sRGB");
+  for (auto& eye : curSlot_->outOpened)
+    for (OpenedTex* t : eye) {
+      if (!t) return no("no output texture");
+      if (t->rtv) continue;
+      D3D11_TEXTURE2D_DESC td{};
+      t->tex->GetDesc(&td);
+      if (!(td.BindFlags & D3D11_BIND_RENDER_TARGET) || td.SampleDesc.Count != 1) return no("the output cannot be drawn into");
+      D3D11_RENDER_TARGET_VIEW_DESC vd{};
+      vd.Format = (DXGI_FORMAT)curSlot_->fmt;
+      vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      if (FAILED(dev_->CreateRenderTargetView(t->tex.Get(), &vd, &t->rtv))) return no("no view of the output");
+    }
+  for (size_t i = 0; i < n; i++) {
+    OverlayDraw d{};
+    if (!srgb(o[i].fmt)) return no("the overlays' format is not sRGB");
+    for (int e = 0; e < 2; e++) {
+      OpenedTex* t = getOrOpen(o[i].h[e], o[i].flags);
+      if (!t) return no("the overlays' texture cannot be opened");
+      if (!t->srv) {
+        D3D11_TEXTURE2D_DESC td{};
+        t->tex->GetDesc(&td);
+        if (!(td.BindFlags & D3D11_BIND_SHADER_RESOURCE) || td.SampleDesc.Count != 1) return no("the overlays' texture cannot be read");
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+        vd.Format = (DXGI_FORMAT)o[i].fmt;
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        vd.Texture2D.MipLevels = 1;
+        if (FAILED(dev_->CreateShaderResourceView(t->tex.Get(), &vd, &t->srv))) return no("no view of the overlays");
+      }
+      d.tex[e] = t;
+      std::copy(std::begin(o[i].map[e]), std::end(o[i].map[e]), d.map[e]);
+    }
+    overlays_.push_back(d);
+  }
+  return true;
+}
+
+// The caller has copied the eye's picture into dst. False: an overlay's own mutex could not be taken.
+bool D3D11Bridge::drawOverlays(int eye, OpenedTex* dst) {
+  ctx_->IASetInputLayout(nullptr);
+  ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  ctx_->VSSetShader(vsOverlay_.Get(), nullptr, 0);
+  ctx_->PSSetShader(psOverlay_.Get(), nullptr, 0);
+  ID3D11Buffer* cbs[1] = {cbOverlay_.Get()};
+  ctx_->PSSetConstantBuffers(0, 1, cbs);
+  ID3D11SamplerState* ss[1] = {sampLinear_.Get()};
+  ctx_->PSSetSamplers(0, 1, ss);
+  ctx_->RSSetState(rsOverlay_.Get());
+  ctx_->OMSetBlendState(bsOverlay_.Get(), nullptr, 0xffffffffu);
+  const D3D11_VIEWPORT vp{0.0f, 0.0f, (float)curSlot_->outW, (float)curSlot_->outH, 0.0f, 1.0f};
+  ctx_->RSSetViewports(1, &vp);
+  ID3D11RenderTargetView* rtv[1] = {dst->rtv.Get()};
+  ctx_->OMSetRenderTargets(1, rtv, nullptr);
+  bool ok = true;
+  for (const OverlayDraw& o : overlays_) {
+    OpenedTex* t = o.tex[eye];
+    if (t->km && t->km->AcquireSync(0, kSyncWaitMs) != S_OK) {
+      ok = false;
+      break;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    t->tex->GetDesc(&td);
+    OverlayCB cb{{}, {(float)td.Width, (float)td.Height}, {}};
+    std::copy(std::begin(o.map[eye]), std::end(o.map[eye]), cb.map);
+    ctx_->UpdateSubresource(cbOverlay_.Get(), 0, nullptr, &cb, 0, 0);
+    ID3D11ShaderResourceView* srv[1] = {t->srv.Get()};
+    ctx_->PSSetShaderResources(0, 1, srv);
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* none[1] = {nullptr};
+    ctx_->PSSetShaderResources(0, 1, none);
+    if (t->km) t->km->ReleaseSync(0);
+  }
+  ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+  return ok;
+}
+
 void D3D11Bridge::forgetSharedHandle(vr::SharedTextureHandle_t h) {
+  overlays_.clear();  // they point into the cache
   cache_.erase(h);
 }
 
@@ -850,8 +1020,10 @@ bool D3D11Bridge::copyToOutput(vr::IVRDriverDirectModeComponent* real, ID3D11Tex
       locked = true;
     }
     ctx_->CopyResource(dst->tex.Get(), src[e]);
-    if (outputTap_ && e == 0) outputTap_(dst->tex.Get(), slot);
+    if (outputTap_ && e == 0) outputTap_(dst->tex.Get(), slot);  // the app's picture alone
+    const bool drawn = overlays_.empty() || drawOverlays(e, dst);
     if (locked) dst->km->ReleaseSync(0);
+    if (!drawn) return false;
     outHandles[e] = curSlot_->outSwap[e].rSharedTextureHandles[slot];
   }
   if (outputTap_) outputTap_(nullptr, 0);

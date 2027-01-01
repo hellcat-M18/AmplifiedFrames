@@ -373,6 +373,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     // single Present shows the app's own rate. 2026-12-04: those go into singleDt_ for the on/off policy (fgPolicyStep).
     presentSeq_++;
     traceBegin(cfg, t0);
+    overlayBegin(cfg, t0);
     if (dtMs > 100.0) {
       // 2026-12-05: an isolated stall (VD's 100 ms syncTexture timeout, about once per 45 s in VRChat) no longer turns
       // FG off: each one became an off for >= kOffHold frames and an on again, two visible changes of VD's pacing on
@@ -655,9 +656,15 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               return syncTexture;
             };
             // sr: the slot is 2x, and copyRingToOutput upscales (fg + sr: blendRingToOutput runs FG then SR)
-            if (wantDouble && bridge_.blendRingToOutput(real_, firstOut)) {
+            bool merged = wantDouble && mergeOverlays(cfg, layer0Info.fmt);
+            const bool doubled = wantDouble && bridge_.blendRingToOutput(real_, firstOut);
+            if (!doubled) {  // one Present: the overlays go as a layer, as without FG
+              bridge_.setOverlays(nullptr, 0);
+              merged = false;
+            }
+            if (doubled) {
               if (fgMode && bridge_.lastWasFg()) netPend_ = {true, gapMs >= 0.0 ? t0 - gapMs : 0.0, t0};
-              submitQueuedWithOutput(firstOut);
+              submitQueuedWithOutput(firstOut, merged);
               double tp0 = qpcMsNow();
               const double preMs = tp0 - t0;
               diagSumPreMs_ += preMs;
@@ -691,7 +698,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               SharedTextureHandle_t secondOut[2] = {0, 0};
               traceOut_ = 1;
               if (bridge_.copyRingToOutput(real_, secondOut)) {
-                submitQueuedWithOutput(secondOut);
+                submitQueuedWithOutput(secondOut, merged);
                 // 2026-12-02: Present #2 must not wait on the compositor's syncTexture (the real driver acquires it at
                 // key 0, which only comes back with the compositor's next frame: one app frame or the 100 ms timeout).
                 // Our output textures were already copied from the ring, so gate this Present with our own sync texture.
@@ -730,6 +737,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               st.fgActive = 0;
               handled = true;
             }
+            bridge_.setOverlays(nullptr, 0);
             if (handled) bridge_.finishFrame();
           }
           bridge_.setNoWait(false);
@@ -783,7 +791,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         double avgP2 = diagOut2Count_ ? diagSumPres2Ms_ / (double)diagOut2Count_ : 0.0;
         double avgPost = diagPostCount_ ? diagSumPostMs_ / (double)diagPostCount_ : 0.0;
         double avgGap = diagGapCount_ ? diagSumGapMs_ / (double)diagGapCount_ : 0.0;
-        ipc.log("DIAG mode=%s%s in=%llu new=%llu appNew=%llu layers=%zu multi=%llu pid1=%u o1=%llu o2=%llu fgOn=%d sw=%d kmFail=%llu d12=%llu d12fb=%llu alpha=%.2f dash=%d s1=%llu syncTo=%llu prevDrop=%llu comp=%llu | dt=%.2f(max %.2f) gap=%.2f(max %.2f) rdy=%.1f(min %.1f max %.1f) rdyCall=%.1f pred=%.1f(%.1f..%.1f) | pre=%.2f(max %.2f) p1=%.2f(max %.2f) midPost=%.2f(max %.2f) p2=%.2f(max %.2f) post=%.2f(max %.2f) | ft=%llu pres=%llu mis=%llu drop=%llu flags=0x%x thr=%u/%u",
+        ipc.log("DIAG mode=%s%s in=%llu new=%llu appNew=%llu layers=%zu multi=%llu pid1=%u o1=%llu o2=%llu fgOn=%d sw=%d kmFail=%llu d12=%llu d12fb=%llu alpha=%.2f dash=%d s1=%llu syncTo=%llu prevDrop=%llu comp=%llu ovm=%llu | dt=%.2f(max %.2f) gap=%.2f(max %.2f) rdy=%.1f(min %.1f max %.1f) rdyCall=%.1f pred=%.1f(%.1f..%.1f) | pre=%.2f(max %.2f) p1=%.2f(max %.2f) midPost=%.2f(max %.2f) p2=%.2f(max %.2f) post=%.2f(max %.2f) | ft=%llu pres=%llu mis=%llu drop=%llu flags=0x%x thr=%u/%u",
                 cfg.mode.c_str(), srOn ? "+sr" : "",  // as set: SteamVR's own frames (comp=) go without
                 (unsigned long long)diagInCount_, (unsigned long long)diagNewCount_,
                 (unsigned long long)diagAppNewCount_, diagMaxLayers_, (unsigned long long)diagMultiLayerCount_, diagLayer1Pid_,
@@ -793,6 +801,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
                 diagMidPostCount_ ? diagAlphaSum_ / (double)diagMidPostCount_ : 0.0,
                 cfg.dashboardVisible ? 1 : 0, (unsigned long long)diagSingleMulti_,
                 (unsigned long long)bridge_.syncTimeouts(), (unsigned long long)diagPrevDrops_, (unsigned long long)diagCompFrames_,
+                (unsigned long long)diagMerged_,
                 avgDt, diagMaxDtMs_, avgGap, diagMaxGapMs_,
                 diagRdyCount_ ? diagRdySum_ / (double)diagRdyCount_ : 0.0, diagRdyCount_ ? diagRdyMin_ : 0.0, diagRdyMax_,
                 diagRdyCallCount_ ? diagRdyCallSum_ / (double)diagRdyCallCount_ : 0.0,
@@ -1060,6 +1069,137 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     }
   }
 
+  // ---- overlays (layer 1, 2027-01-01) ----
+  // SteamVR draws the overlays (XSOverlay, ...) on a layer of their own with a head pose of its own. How far that pose is
+  // from the one of the app's picture, and how much the difference changes from frame to frame: what overlays shake by
+  // when whoever puts the layers together uses one pose for all of them. Logged once a second.
+  struct OverlayStats {
+    uint32_t n = 0, steps = 0;
+    double rot = 0, rotMax = 0, pos = 0, posMax = 0, step2 = 0, stepMax = 0, posStep2 = 0, pred0 = 0, pred1 = 0;
+  } ovStats_;
+  double ovLogMs_ = 0.0, ovPrev_[6] = {};
+  int64_t ovPrevSeq_ = -2;
+  bool ovDash_ = false;
+  double ovTestMs_ = -1.0;    // overlay_pose_test: when the dashboard closed
+  float ovTurn_ = 0.0f;       // the turn added now, radians
+  void overlayBegin(const af::DriverConfig& cfg, double t0) {
+    ovTurn_ = 0.0f;
+    if (cfg.overlayPoseTest != 0.0f) {
+      if (ovDash_ && !cfg.dashboardVisible) {
+        ovTestMs_ = t0;
+        af::IpcHub::instance().log("overlay test: %.1f deg every other second, from 3 to 15 s from now", cfg.overlayPoseTest);
+      }
+      const double s = ovTestMs_ < 0.0 || cfg.dashboardVisible ? -1.0 : (t0 - ovTestMs_) / 1000.0;
+      if (s >= 3.0 && s < 15.0 && (int)s % 2) {
+        ovTurn_ = cfg.overlayPoseTest * 0.01745329f;
+        if (auto* r = trace_.cur()) r->flags |= af::PoseTrace::kOvTest;
+      }
+    }
+    ovDash_ = cfg.dashboardVisible;
+    if (queuedLayers_.size() > 1) {
+      const auto& a = queuedLayers_[0].eye[0];
+      const auto& b = queuedLayers_[1].eye[0];
+      float r[9];
+      computeEyeRot(a.mHmdPose, b.mHmdPose, r);
+      const double deg = 57.2957795;
+      const double d[6] = {0.5 * (r[7] - r[5]) * deg, 0.5 * (r[2] - r[6]) * deg, 0.5 * (r[3] - r[1]) * deg,
+                           (b.mHmdPose.m[0][3] - a.mHmdPose.m[0][3]) * 1000.0, (b.mHmdPose.m[1][3] - a.mHmdPose.m[1][3]) * 1000.0,
+                           (b.mHmdPose.m[2][3] - a.mHmdPose.m[2][3]) * 1000.0};
+      auto len = [](double x, double y, double z) { return std::sqrt(x * x + y * y + z * z); };
+      OverlayStats& s = ovStats_;
+      const double rot = len(d[0], d[1], d[2]), pos = len(d[3], d[4], d[5]);
+      s.n++;
+      s.rot += rot, s.rotMax = std::max(s.rotMax, rot), s.pos += pos, s.posMax = std::max(s.posMax, pos);
+      s.pred0 += a.flHmdPosePredictionTimeInSecondsFromNow, s.pred1 += b.flHmdPosePredictionTimeInSecondsFromNow;
+      if (ovPrevSeq_ + 1 == presentSeq_) {
+        const double st = len(d[0] - ovPrev_[0], d[1] - ovPrev_[1], d[2] - ovPrev_[2]);
+        const double ps = len(d[3] - ovPrev_[3], d[4] - ovPrev_[4], d[5] - ovPrev_[5]);
+        s.steps++, s.step2 += st * st, s.stepMax = std::max(s.stepMax, st), s.posStep2 += ps * ps;
+      }
+      std::copy(std::begin(d), std::end(d), ovPrev_);
+      ovPrevSeq_ = presentSeq_;
+      if (auto* rec = trace_.cur()) {
+        std::memcpy(rec->ovPose, b.mHmdPose.m, sizeof rec->ovPose);
+        rec->ovPred = b.flHmdPosePredictionTimeInSecondsFromNow;
+        std::lock_guard<std::mutex> lk(swapMu_);
+        if (auto it = swapByHandle_.find(b.hTexture); it != swapByHandle_.end())
+          for (uint32_t i = 0; i < 3; i++)
+            if (it->second.set[i] == b.hTexture) rec->ovIdx = i + 1;
+      }
+    }
+    if (t0 - ovLogMs_ >= 1000.0) {
+      const OverlayStats& s = ovStats_;
+      if (s.n)
+        af::IpcHub::instance().log(
+            "OVERLAY n=%u/%u pose against the app's: %.3f deg (max %.3f) %.1f mm (max %.1f), change per frame %.3f deg (max %.3f) %.2f mm, pred %.1f / app %.1f ms%s",
+            s.n, presentSeq_ > ovLogSeq_ ? (uint32_t)(presentSeq_ - ovLogSeq_) : 0u, s.rot / s.n, s.rotMax, s.pos / s.n, s.posMax,
+            s.steps ? std::sqrt(s.step2 / s.steps) : 0.0, s.stepMax, s.steps ? std::sqrt(s.posStep2 / s.steps) : 0.0,
+            1000.0 * s.pred1 / s.n, 1000.0 * s.pred0 / s.n, ovTurn_ != 0.0f ? " [test: turned]" : "");
+      ovStats_ = OverlayStats{};
+      ovLogMs_ = t0;
+      ovLogSeq_ = presentSeq_;
+    }
+  }
+  int64_t ovLogSeq_ = 0;
+  // ---- overlay_merge (2027-01-02) ----
+  // VD is handed the same overlays twice per app frame, and they shook along with the head; layer 0, which it turns by the
+  // pose of its own, did not. SteamVR gives both layers the same pose, so the overlays can go into our two pictures.
+  uint64_t diagMerged_ = 0;  // doubled frames whose overlays were drawn into our pictures
+  const char* mergeWhy_ = "";
+  bool mergeOverlays(const af::DriverConfig& cfg, uint32_t appFmt) {
+    if (queuedLayers_.size() < 2) return false;
+    const char* why = "";
+    std::vector<af::D3D11Bridge::Overlay> v;
+    if (!cfg.overlayMerge) why = "turned off (overlay_merge)";
+    else if (cfg.overlayPoseTest != 0.0f) why = "overlay_pose_test needs the layer";
+    for (size_t i = 1; i < queuedLayers_.size() && !*why; i++) {
+      af::D3D11Bridge::Overlay o;
+      {
+        std::lock_guard<std::mutex> lk(swapMu_);
+        auto it = swapByHandle_.find(queuedLayers_[i].eye[0].hTexture);
+        if (it == swapByHandle_.end()) {
+          why = "unknown texture";
+          break;
+        }
+        o.fmt = it->second.fmt;
+        o.flags = it->second.flags;
+      }
+      for (int e = 0; e < 2; e++) {
+        o.h[e] = queuedLayers_[i].eye[e].hTexture;
+        const VRTextureBounds_t& b = queuedLayers_[i].eye[e].bounds;
+        const VRTextureBounds_t& a = crop_.on ? crop_.outBounds[e] : queuedLayers_[0].eye[e].bounds;
+        const float w = a.uMax - a.uMin, h = a.vMax - a.vMin;
+        if (std::fabs(w) < 1e-3f || std::fabs(h) < 1e-3f) {
+          why = "empty bounds";
+          break;
+        }
+        o.map[e][0] = (b.uMax - b.uMin) / w;
+        o.map[e][1] = (b.vMax - b.vMin) / h;
+        o.map[e][2] = b.uMin - a.uMin * o.map[e][0];
+        o.map[e][3] = b.vMin - a.vMin * o.map[e][1];
+      }
+      v.push_back(o);
+    }
+    const bool ok = !*why && bridge_.setOverlays(v.data(), v.size(), &why);
+    if (std::strcmp(why, mergeWhy_) != 0 || (ok && !diagMerged_))
+      af::IpcHub::instance().log("overlays: %s%s (app fmt %u)", ok ? "drawn into our pictures while frames go out twice" : "left as a layer: ",
+                                 why, appFmt);
+    mergeWhy_ = why;
+    diagMerged_ += ok;
+    return ok;
+  }
+  /** pose_trace: layer 1's picture at the Present being prepared. */
+  void overlayPicture() {
+    if (!trace_.on() || queuedLayers_.size() < 2) return;
+    const SharedTextureHandle_t h = queuedLayers_[1].eye[0].hTexture;
+    uint32_t flags = 0;
+    {
+      std::lock_guard<std::mutex> lk(swapMu_);
+      if (auto it = swapByHandle_.find(h); it != swapByHandle_.end()) flags = it->second.flags;
+    }
+    trace_.overlay(bridge_.device(), bridge_.context(), traceOut_, bridge_.layerTexture(h, flags));
+  }
+
   // ---- pose_trace (af_pose_trace.h) ----
   af::PoseTrace trace_;
   bool traceDash_ = false;
@@ -1236,9 +1376,20 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
   }
 
   /** Submits the queued layers with layer 0's textures replaced by ours. */
-  void submitQueuedWithOutput(const SharedTextureHandle_t eye0Out[2]) {
-    for (size_t i = 0; i < queuedLayers_.size(); i++) {
+  /** merged: the overlays are in eye0Out already (mergeOverlays). */
+  void submitQueuedWithOutput(const SharedTextureHandle_t eye0Out[2], bool merged = false) {
+    overlayPicture();
+    for (size_t i = 0; i < (merged ? 1 : queuedLayers_.size()); i++) {
       SubmitLayerPerEye_t arr[2] = {queuedLayers_[i].eye[0], queuedLayers_[i].eye[1]};
+      if (i > 0 && ovTurn_ != 0.0f)
+        for (auto& x : arr) {  // pose * rotation about the head's y axis
+          const float c = cosf(ovTurn_), s = sinf(ovTurn_);
+          for (auto& m : x.mHmdPose.m) {
+            const float a = m[0], b = m[2];
+            m[0] = a * c - b * s;
+            m[2] = a * s + b * c;
+          }
+        }
       if (i == 0) {
         arr[0].hTexture = eye0Out[0];
         arr[1].hTexture = eye0Out[1];

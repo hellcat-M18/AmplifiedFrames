@@ -145,6 +145,8 @@ static void applyConfig(DriverConfig& c, const Json& j) {
   num("fg_alpha", c.fgAlpha);
   boolean("verbose_log", c.verboseLog);
   boolean("pose_trace", c.poseTrace);
+  num("overlay_pose_test", c.overlayPoseTest);
+  boolean("overlay_merge", c.overlayMerge);
   boolean("queue_drain", c.queueDrain);
   num("stall_test_s", c.stallTestS);
   boolean("fg_off_dashboard", c.fgOffDashboard);

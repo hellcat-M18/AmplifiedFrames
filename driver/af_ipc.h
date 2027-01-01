@@ -49,6 +49,12 @@ struct DriverConfig {
   int jitterPhases = 8;
   bool dashboardVisible = false;  // runtime state from the GUI (IPC "dashboard_visible" only, never from config.json)
   bool poseTrace = false;  // record the last 20 s and write them when the dashboard opens (af_pose_trace.h)
+  // test (2027-01-01): does VD use the pose of every layer, or layer 0's for all? From 3 to 15 s after the dashboard closes
+  // the overlays' pose is turned by this many degrees every other second; their picture stays as it is
+  float overlayPoseTest = 0.0f;
+  // 2027-01-02: while every frame goes to VD twice, the overlays (SteamVR's layer 1) are drawn into our two pictures instead
+  // of being handed over as a layer: VD does not look at that layer's pose, and overlays shook along with the head
+  bool overlayMerge = true;
   bool queueDrain = true;   // drop one frame when the app's frames always wait in SteamVR's queue (af_queue_drain.h)
   float stallTestS = 0.0f;  // test: every so many seconds PostPresent takes 108 ms longer, what brings that state about
   bool verboseLog = false;

@@ -34,6 +34,18 @@
 //   (2027-01-01, a user report: the dashboard stops working): SteamVR's own pictures (the dashboard, its home) come in turns
 //   with the app's, SR on. They must reach VD as they are, without SR's GPU time, and SR must be there for the app at once.
 //   --size: the recommended eye size; the app draws at 0.87 of it, SteamVR at 1.33 of it, as in the report
+//
+//   af_pose_trace_test <dir> --good --overlay [--fg] [--sec 24]
+//   (2027-01-01, overlays shake with FG on even when nothing moves): SteamVR's layer 1 with windows that stand still in the
+//   world, drawn at a head pose of its own (12 ms less ahead than the app's, +-0.05 deg of noise). The head is nearly still
+//   in the first half. The dashboard opens and closes a third into the run, so the pose test runs too.
+//   tools/pose_trace.py must find: content with its own pose, off by the noise against the app's
+//
+//   af_pose_trace_test <dir> --merge [--fg] [--sr] [--size 1024]
+//   (2027-01-02, overlays shake along with the head): frames that go out twice must come with one layer and the overlays in
+//   both pictures, the right colour (translucent ones too) and in the right place, for both eyes, with other sizes, flipped
+//   and cropped bounds; frames that go out once keep the overlays as a layer
+//   af_pose_trace_test <dir> --mergebench [--size 2688]: the GPU time of it
 #include "../af_proxy_driver.cpp"
 
 #include <timeapi.h>
@@ -103,18 +115,32 @@ struct FakeVd : IVRDriverDirectModeComponent {
     double t = 0.0;
     bool used = false;
     HmdMatrix34_t pose{};
+    VRTextureBounds_t bounds{};
+    int eye = 0;
+    size_t layers = 0;
     int out = 0;  // --edge: 1 = the app frame's first picture (generated with --fg), 2 = the second
   };
   int outOfFrame = 0;
   bool check = false;
   Shot shot[8];
   int shotIdx = 0;
-  SharedTextureHandle_t layer = 0;
+  bool bothEyes = false;  // --merge: every other pair of pictures is the right eye's
+  SharedTextureHandle_t layer = 0, layerEye[2] = {};
+  VRTextureBounds_t layerBounds[2] = {};
+  size_t layerCount = 0;
   std::unordered_map<SharedTextureHandle_t, ComPtr<ID3D11Texture2D>> syncs, eyes;
   std::function<void(const Shot&, const uint8_t*, UINT pitch)> onShot;
   uint32_t syncMissed = 0;
   HmdMatrix34_t layerPose{};
-  void SubmitLayer(const SubmitLayerPerEye_t (&eye)[2]) override { layer = eye[0].hTexture, layerPose = eye[0].mHmdPose; }
+  std::vector<HmdMatrix34_t> layers;  // the poses of this Present's layers
+  std::function<void(const std::vector<HmdMatrix34_t>&)> onLayers;
+  void SubmitLayer(const SubmitLayerPerEye_t (&eye)[2]) override {
+    if (layers.empty()) {
+      layer = eye[0].hTexture, layerPose = eye[0].mHmdPose;
+      for (int e = 0; e < 2; e++) layerEye[e] = eye[e].hTexture, layerBounds[e] = eye[e].bounds;
+    }
+    layers.push_back(eye[0].mHmdPose);
+  }
   void look(Shot& s) {
     if (!s.used) return;
     s.used = false;
@@ -129,6 +155,8 @@ struct FakeVd : IVRDriverDirectModeComponent {
       if (!t && FAILED(dev->OpenSharedResource((HANDLE)(uintptr_t)h, IID_PPV_ARGS(&t)))) return nullptr;
       return t.Get();
     };
+    const int eye = bothEyes ? shotIdx >> 1 & 1 : 0;
+    const SharedTextureHandle_t layer = layerEye[eye];
     auto it = tex.find(layer);
     ID3D11Texture2D* src = it != tex.end() ? it->second.Get() : layer ? open(eyes, layer) : nullptr;
     ID3D11Texture2D* st = sync ? open(syncs, sync) : nullptr;
@@ -154,11 +182,17 @@ struct FakeVd : IVRDriverDirectModeComponent {
     ctx->Flush();
     s.t = qpcMsNow();
     s.pose = layerPose;
+    s.bounds = layerBounds[eye];
+    s.eye = eye;
+    s.layers = layerCount;
     s.out = outOfFrame;
     s.used = true;
   }
   void Present(SharedTextureHandle_t sync) override {
     outOfFrame++;
+    if (onLayers) onLayers(layers);
+    layerCount = layers.size();
+    layers.clear();
     if (check) take(sync);
     if (taken > qpcMsNow()) sleepUntil(taken);
     taken = vsyncAfter(qpcMsNow());
@@ -185,9 +219,11 @@ struct FakeDisplay : IVRDisplayComponent {
 struct M3 {
   float m[3][3];
 };
-M3 headAt(double tMs) {  // a turn that keeps changing its speed, as a head does
+double g_headScale = 1.0;
+M3 headAt(double tMs, double addYaw = 0.0, double addPitch = 0.0) {  // a turn that keeps changing its speed, as a head does
   const double s = tMs * 0.001;
-  const float y = (float)(0.6 * std::sin(2.1 * s) + 0.12 * std::sin(7.0 * s)), p = (float)(0.2 * std::sin(3.3 * s));
+  const float y = (float)(g_headScale * (0.6 * std::sin(2.1 * s) + 0.12 * std::sin(7.0 * s)) + addYaw),
+              p = (float)(g_headScale * 0.2 * std::sin(3.3 * s) + addPitch);
   const float cy = cosf(y), sy = sinf(y), cp = cosf(p), sp = sinf(p);
   return {{{cy, sy * sp, sy * cp}, {0, cp, -sp}, {-sy, cy * sp, cy * cp}}};
 }
@@ -853,6 +889,267 @@ int runQueue(const char* dir, double sec, bool fg, af::DriverConfig cfg) {
 }
 }  // namespace
 
+namespace {
+/** --merge: overlays drawn into our pictures (2027-01-02). The app's picture is one colour; the overlays are known boxes. */
+struct MergeBox {
+  float u0, v0, u1, v1;  // in the view as SteamVR means it, 0..1, v down
+  float lin[3], a;       // premultiplied colour in linear light, alpha
+};
+float toLin(float s) { return s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f); }
+float toSrgb(float l) { return l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f; }
+constexpr MergeBox kBoxes[3] = {{0.25f, 0.1875f, 0.4375f, 0.3125f, {0.55f, 0.02f, 0.10f}, 1.0f},
+                                {0.5f, 0.5f, 0.75f, 0.6875f, {0.40f, 0.30f, 0.02f}, 0.5f},
+                                {0.25f, 0.625f, 0.375f, 0.8125f, {0.0f, 0.0f, 0.0f}, 0.25f}};
+constexpr float kBoxShift[2] = {0.0f, 0.0625f};  // the right eye sees them further right
+
+void mergePicture(UINT size, int eye, bool flipV, std::vector<uint32_t>& px) {
+  px.assign((size_t)size * size, 0u);
+  for (const MergeBox& b : kBoxes) {
+    uint32_t c = (uint32_t)std::lround(b.a * 255.0f) << 24;
+    for (int k = 0; k < 3; k++) c |= (uint32_t)std::lround(toSrgb(b.lin[k]) * 255.0f) << (8 * k);
+    for (UINT y = (UINT)(b.v0 * size); y < (UINT)(b.v1 * size); y++)
+      for (UINT x = (UINT)((b.u0 + kBoxShift[eye]) * size); x < (UINT)((b.u1 + kBoxShift[eye]) * size); x++)
+        px[(size_t)(flipV ? size - 1 - y : y) * size + x] = c;
+  }
+}
+
+int runMerge(const char* dir, bool fg, af::DriverConfig cfg) {
+  auto& ipc = af::IpcHub::instance();
+  FakeVd vd;
+  makeDevice(vd.dev, vd.ctx);
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  makeDevice(dev, ctx);
+  auto proxy = std::make_unique<ProxyDirectModeComponent>(&vd);
+  struct Phase {
+    const char* name;
+    double sec;
+    int ov;  // 0 none, 1 the app's size, 2 another size
+    bool ovFlip, crop, appFlip, merge, fgOff;
+  };
+  const Phase phases[] = {{"other size", 5.0, 2, false, false, false, true, false},
+                          {"same size", 2.0, 1, false, false, false, true, false},
+                          {"overlays upside down", 2.0, 1, true, false, false, true, false},
+                          {"app upside down", 2.0, 2, false, false, true, true, false},
+                          {"app cropped", 5.0, 2, false, true, false, true, false},
+                          {"merge off", 2.0, 2, false, false, false, false, false},
+                          {"FG off", 3.0, 2, false, false, false, true, true},
+                          {"no overlay", 3.0, 0, false, false, false, true, false},
+                          {"again", 2.0, 2, false, false, false, true, false}};
+  constexpr int kPhases = 9;
+  const UINT big = (kSize * 13 / 12 + 15) & ~15u, ovSize[2] = {kSize, big};
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2], ovSet[2][2];
+  ComPtr<ID3D11Texture2D> eyeTex[2], ovTex[2][2][3];
+  for (int e = 0; e < 2; e++) {
+    IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+    proxy->CreateSwapTextureSet(4242, &sd, &eye[e]);
+    hr(dev->OpenSharedResource((HANDLE)(uintptr_t)eye[e].rSharedTextureHandles[0], IID_PPV_ARGS(&eyeTex[e])), "eye texture");
+    for (int k = 0; k < 2; k++) {
+      sd.nWidth = sd.nHeight = ovSize[k];
+      proxy->CreateSwapTextureSet(4343, &sd, &ovSet[k][e]);
+      for (int i = 0; i < 3; i++)
+        hr(dev->OpenSharedResource((HANDLE)(uintptr_t)ovSet[k][e].rSharedTextureHandles[i], IID_PPV_ARGS(&ovTex[k][e][i])), "overlay texture");
+    }
+  }
+  HANDLE hSync = nullptr;
+  auto sync = makeShared(dev.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, hSync);
+  ComPtr<IDXGIKeyedMutex> km;
+  hr(sync.As(&km), "sync mutex");
+
+  struct Res {
+    uint32_t doubled = 0, single = 0, wrongLayers = 0, with = 0, without = 0, badColour = 0, badEdge = 0, stray = 0;
+    int colErr = 0;
+    float edgeErr = 0.0f;
+  } res[kPhases];
+  std::vector<size_t> counts;
+  size_t lastLayers = 0;
+  vd.onLayers = [&](const std::vector<HmdMatrix34_t>& l) { counts.push_back(lastLayers = l.size()); };
+  vd.bothEyes = true;
+  vd.onShot = [&](const FakeVd::Shot& s, const uint8_t* px, UINT pitch) {
+    const int p = (int)std::lround(s.pose.m[0][3] * 1000.0f) - 1;
+    if (p < 0 || p >= kPhases) return;
+    Res& q = res[p];
+    const bool want = phases[p].ov && s.layers == 1;  // one layer although there were overlays: they must be in the picture
+    const float bw = s.bounds.uMax - s.bounds.uMin, bh = s.bounds.vMax - s.bounds.vMin;
+    auto at = [&](float u, float v) {  // view -> texture, as whoever shows it does
+      const int x = std::clamp((int)((s.bounds.uMin + u * bw) * s.w), 0, (int)s.w - 1), y = std::clamp((int)((s.bounds.vMin + v * bh) * s.h), 0, (int)s.h - 1);
+      return px + (size_t)y * pitch + x * 4;
+    };
+    const uint8_t* bg = at(0.06f, 0.5f);
+    (want ? q.with : q.without)++;
+    const float shift = kBoxShift[s.eye];
+    bool colour = false, stray = false;
+    for (const MergeBox& b : kBoxes)
+      for (float fu : {0.1f, 0.5f, 0.9f})
+        for (float fv : {0.1f, 0.5f, 0.9f}) {
+          const uint8_t* o = at(b.u0 + shift + fu * (b.u1 - b.u0), b.v0 + fv * (b.v1 - b.v0));
+          for (int k = 0; k < 3; k++) {
+            const float e = want ? 255.0f * toSrgb(b.lin[k] + (1.0f - b.a) * toLin(bg[k] / 255.0f)) : (float)bg[k];
+            const int d = (int)std::lround(std::fabs(o[k] - e));
+            q.colErr = std::max(q.colErr, d);
+            colour |= d > 2;
+          }
+        }
+    const float m = 4.0f / s.w;
+    for (float v = 0.02f; v < 0.98f; v += 0.009f)
+      for (float u = 0.02f; u < 0.98f; u += 0.009f) {
+        bool in = false;
+        for (const MergeBox& b : kBoxes) in |= u > b.u0 + shift - m && u < b.u1 + shift + m && v > b.v0 - m && v < b.v1 + m;
+        if (!in)
+          for (int k = 0; k < 3; k++) stray |= std::abs(at(u, v)[k] - bg[k]) > 3;
+      }
+    q.badColour += colour;
+    q.stray += stray;
+    if (want) {  // the first box's edges, to parts of a pixel: how much of the line it covers, and where its middle is
+      const MergeBox& b = kBoxes[0];
+      for (int dir : {0, 1}) {
+        const float lo = dir ? b.v0 : b.u0 + shift, hi = dir ? b.v1 : b.u1 + shift, other = dir ? (b.u0 + b.u1) / 2 + shift : (b.v0 + b.v1) / 2;
+        const float full = at((b.u0 + b.u1) / 2 + shift, (b.v0 + b.v1) / 2)[0], n = (float)(dir ? s.h * std::fabs(bh) : s.w * std::fabs(bw));
+        double sum = 0.0, mid = 0.0;
+        for (float i = std::floor((lo - 0.03f) * n) + 0.5f; i < (hi + 0.03f) * n; i += 1.0f) {
+          const float c = i / n;
+          const double lin = (toLin((dir ? at(other, c) : at(c, other))[0] / 255.0f) - toLin(bg[0] / 255.0f)) / (toLin(full / 255.0f) - toLin(bg[0] / 255.0f));
+          sum += lin, mid += lin * i;
+        }
+        const float e = std::max(std::fabs((float)sum - (hi - lo) * n), std::fabs((float)(mid / sum) - (lo + hi) / 2 * n));
+        q.edgeErr = std::max(q.edgeErr, e);
+        q.badEdge += e > 0.25f;
+      }
+    }
+  };
+
+  std::vector<uint32_t> app((size_t)kSize * kSize, 0xff5a8c50u), ov;
+  for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, app.data(), kSize * 4, 0);
+  g_t0 = qpcMsNow();
+  vd.check = true;
+  const std::string mode = cfg.mode;
+  int f = 0;
+  for (int p = 0; p < kPhases; p++) {
+    const Phase& ph = phases[p];
+    cfg.overlayMerge = ph.merge;
+    cfg.mode = !ph.fgOff ? mode : cfg.srEnabled ? "passthrough" : "copy_passthrough";  // not by a fast app: a busy GPU keeps FG on
+    ipc.setConfigForTest(cfg, dir);
+    if (ph.ov)
+      for (int e = 0; e < 2; e++) {
+        mergePicture(ovSize[ph.ov - 1], e, ph.ovFlip, ov);
+        for (auto& x : ovTex[ph.ov - 1][e]) ctx->UpdateSubresource(x.Get(), 0, nullptr, ov.data(), ovSize[ph.ov - 1] * 4, 0);
+      }
+    const double t0 = qpcMsNow();
+    for (; qpcMsNow() - t0 < ph.sec * 1000.0; f++) {
+      hr(km->AcquireSync(0, 1000), "sync");
+      km->ReleaseSync(0);
+      ctx->Flush();
+      const M3 head = headAt(qpcMsNow() - g_t0);
+      IVRDriverDirectModeComponent::SubmitLayerPerEye_t l[2] = {};
+      for (int e = 0; e < 2; e++) {
+        l[e].hTexture = eye[e].rSharedTextureHandles[0];
+        l[e].bounds = {0.0f, 0.0f, ph.crop ? 0.75f : 1.0f, ph.crop ? 0.75f : 1.0f};
+        if (ph.appFlip) std::swap(l[e].bounds.vMin, l[e].bounds.vMax);
+        for (int r = 0; r < 3; r++)
+          for (int j = 0; j < 3; j++) l[e].mHmdPose.m[r][j] = head.m[r][j];
+        l[e].mHmdPose.m[0][3] = (p + 1) * 0.001f;
+        l[e].flHmdPosePredictionTimeInSecondsFromNow = 0.025f;
+      }
+      proxy->SubmitLayer(l);
+      if (ph.ov) {
+        for (int e = 0; e < 2; e++) {
+          l[e].hTexture = ovSet[ph.ov - 1][e].rSharedTextureHandles[f % 3];
+          l[e].bounds = {0.0f, ph.ovFlip ? 1.0f : 0.0f, 1.0f, ph.ovFlip ? 0.0f : 1.0f};
+        }
+        proxy->SubmitLayer(l);
+      }
+      counts.clear();
+      proxy->Present((SharedTextureHandle_t)hSync);
+      proxy->PostPresent(nullptr);
+      (counts.size() == 2 ? res[p].doubled : res[p].single)++;
+      const size_t layers = !ph.ov || (counts.size() == 2 && ph.merge) ? 1 : 2;
+      for (size_t n : counts) res[p].wrongLayers += n != layers;
+      Sleep(15);  // slower than the refresh: FG stays on
+    }
+  }
+  for (int i = 0; i < 8; i++) vd.look(vd.shot[vd.shotIdx++ % 8]);
+  vd.check = false;
+  proxy.reset();
+  bool ok = true;
+  for (int p = 0; p < kPhases; p++) {
+    const Res& q = res[p];
+    const bool merges = phases[p].ov && phases[p].merge && !phases[p].fgOff;
+    const bool good = !q.wrongLayers && !q.badColour && !q.badEdge && !q.stray && (merges ? q.with > 40 : q.without > 40) &&
+                      (phases[p].fgOff ? q.single > 40 && !q.doubled : q.doubled > 20);
+    ok &= good;
+    printf("merge: %-21s %s | frames twice %u once %u, wrong number of layers %u | pictures with overlays %u without %u, wrong colour %u (off by up to %d of 255), "
+           "edge off %u (up to %.3f px), something elsewhere %u\n",
+           phases[p].name, good ? "ok    " : "FAILED", q.doubled, q.single, q.wrongLayers, q.with, q.without, q.badColour, q.colErr, q.badEdge, q.edgeErr, q.stray);
+  }
+  printf("merge: fg %d sr %d, %u syncs missed\nMERGE %s\n", fg, cfg.srEnabled, vd.syncMissed, ok && !vd.syncMissed ? "OK" : "FAILED");
+  return ok && !vd.syncMissed ? 0 : 1;
+}
+
+/** --mergebench: GPU time of the output copies with and without overlays, both eyes of one Present. */
+int runMergeBench() {
+  FakeVd vd;
+  makeDevice(vd.dev, vd.ctx);
+  const UINT big = (kSize * 13 / 12 + 15) & ~15u;
+  af::D3D11Bridge br;
+  IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2], ovSet[2];
+  std::vector<uint32_t> app((size_t)kSize * kSize, 0xff5a8c50u), ov;
+  for (int e = 0; e < 2; e++) {
+    sd.nWidth = sd.nHeight = kSize;
+    vd.CreateSwapTextureSet(1, &sd, &eye[e]);
+    vd.ctx->UpdateSubresource(vd.tex[eye[e].rSharedTextureHandles[0]].Get(), 0, nullptr, app.data(), kSize * 4, 0);
+    sd.nWidth = sd.nHeight = big;
+    vd.CreateSwapTextureSet(1, &sd, &ovSet[e]);
+  }
+  if (!br.init() || !br.ensureOutputSize(&vd, kSize, kSize, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1)) return 1;
+  br.setNoWait(true);
+  ComPtr<ID3D11Query> dj, ts[2];
+  D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+  hr(br.device()->CreateQuery(&qd, &dj), "query");
+  qd.Query = D3D11_QUERY_TIMESTAMP;
+  for (auto& t : ts) hr(br.device()->CreateQuery(&qd, &t), "query");
+  printf("mergebench: app %u, overlays %u\n", kSize, big);
+  for (int c = 0; c < 4; c++) {  // no overlays, an empty layer, the boxes, all of the view
+    for (int e = 0; e < 2; e++) {
+      mergePicture(big, e, false, ov);
+      if (c == 1) std::fill(ov.begin(), ov.end(), 0u);
+      if (c == 3) std::fill(ov.begin(), ov.end(), 0xc0808080u);
+      vd.ctx->UpdateSubresource(vd.tex[ovSet[e].rSharedTextureHandles[0]].Get(), 0, nullptr, ov.data(), big * 4, 0);
+    }
+    vd.ctx->Flush();
+    Sleep(50);
+    std::vector<double> ms;
+    for (int i = 0; i < 300; i++) {
+      if (!br.ingestEyePair(eye[0].rSharedTextureHandles[0], eye[1].rSharedTextureHandles[0], 0, 0)) return 1;
+      af::D3D11Bridge::Overlay o;
+      o.h[0] = ovSet[0].rSharedTextureHandles[0], o.h[1] = ovSet[1].rSharedTextureHandles[0], o.fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+      const char* why = "";
+      if (!br.setOverlays(&o, c ? 1 : 0, &why)) return printf("no: %s\n", why), 1;
+      SharedTextureHandle_t out[2];
+      br.context()->Begin(dj.Get());
+      br.context()->End(ts[0].Get());
+      if (!br.copyRingToOutput(&vd, out)) return 1;
+      br.context()->End(ts[1].Get());
+      br.context()->End(dj.Get());
+      br.finishFrame();
+      D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+      UINT64 t[2] = {};
+      while (br.context()->GetData(dj.Get(), &d, sizeof d, 0) == S_FALSE) Sleep(0);
+      for (int k = 0; k < 2; k++)
+        while (br.context()->GetData(ts[k].Get(), &t[k], sizeof t[k], 0) == S_FALSE) Sleep(0);
+      if (!d.Disjoint && i >= 50) ms.push_back(1000.0 * (double)(t[1] - t[0]) / (double)d.Frequency);
+      Sleep(2);
+    }
+    std::sort(ms.begin(), ms.end());
+    const char* names[4] = {"copy alone", "empty layer", "boxes (9 %)", "all of the view"};
+    printf("  %-16s median %.3f ms, 95 %% %.3f ms\n", names[c], ms[ms.size() / 2], ms[ms.size() * 95 / 100]);
+  }
+  br.setOverlays(nullptr, 0);
+  br.shutdown();
+  return 0;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "af_pose_trace_test <dir> [--sec 12] [--fg] [--sr] [--good] [--off] [--opens N]\n");
@@ -867,7 +1164,7 @@ int main(int argc, char** argv) {
   }
   double sec = 12.0;
   int opens = 1;
-  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, home = false, nosr = false, timing = false;
+  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, home = false, overlay = false, merge = false, mergebench = false, nosr = false, timing = false;
   float scale = 1.0f, turn = 1.0f;
   int load = 0;
   uint32_t extra = 0;
@@ -886,6 +1183,9 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--extra" && i + 1 < argc) extra = (uint32_t)atoi(argv[++i]);
     else if (std::string(argv[i]) == "--edge") edge = true;
     else if (std::string(argv[i]) == "--home") home = true;
+    else if (std::string(argv[i]) == "--overlay") overlay = true;
+    else if (std::string(argv[i]) == "--merge") merge = true;
+    else if (std::string(argv[i]) == "--mergebench") mergebench = true;
     else if (std::string(argv[i]) == "--nosr") nosr = true;
     else if (std::string(argv[i]) == "--ham" && i + 1 < argc) g_ham = atoi(argv[++i]);
     else if (std::string(argv[i]) == "--turn" && i + 1 < argc) turn = (float)atof(argv[++i]);
@@ -909,6 +1209,12 @@ int main(int argc, char** argv) {
   static FakeDisplay disp;
   g_realDisplay = &disp;
   if (timing) return runTiming(argv[1], cfg);
+  if (mergebench) return runMergeBench();
+  if (merge) {
+    cfg.poseTrace = false;
+    ipc.setConfigForTest(cfg, argv[1]);
+    return runMerge(argv[1], fg, cfg);
+  }
   if (queue) {
     cfg.mode = fg ? "fg" : sr ? "passthrough" : "copy_passthrough";
     cfg.poseTrace = true;
@@ -960,8 +1266,33 @@ int main(int argc, char** argv) {
   ComPtr<IDXGIKeyedMutex> km;
   hr(sync.As(&km), "sync mutex");
 
+  IVRDriverDirectModeComponent::SwapTextureSet_t ovSet[2];
+  ComPtr<ID3D11Texture2D> ovTex[2][3];
+  uint32_t ovTurned = 0, ovKept = 0, ovWrong = 0;
+  HmdMatrix34_t ovPose{};
+  std::mt19937 ovRnd(3);
+  if (overlay) {
+    cfg.overlayPoseTest = 3.0f;
+    ipc.setConfigForTest(cfg, argv[1]);
+    opens = 1;
+    for (int e = 0; e < 2; e++) {
+      proxy->CreateSwapTextureSet(4343, &sd, &ovSet[e]);
+      for (int i = 0; i < 3; i++)
+        hr(dev->OpenSharedResource((HANDLE)(uintptr_t)ovSet[e].rSharedTextureHandles[i], IID_PPV_ARGS(&ovTex[e][i])), "overlay texture");
+    }
+    vd.onLayers = [&](const std::vector<HmdMatrix34_t>& l) {
+      if (l.size() < 2) return;
+      float r[9];  // ours against what "SteamVR" handed over
+      for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) r[i * 3 + j] = ovPose.m[0][i] * l[1].m[0][j] + ovPose.m[1][i] * l[1].m[1][j] + ovPose.m[2][i] * l[1].m[2][j];
+      const float yaw = asinf(std::clamp(r[2], -1.0f, 1.0f)) * 57.29578f;
+      (std::abs(yaw) < 0.01f ? ovKept : std::abs(yaw - 3.0f) < 0.02f ? ovTurned : ovWrong)++;
+    };
+  }
+
   World world;
-  std::vector<uint32_t> px((size_t)kSize * kSize);
+  std::vector<uint32_t> px((size_t)kSize * kSize), opx(overlay ? px.size() : 0);
+  bool ovOpened = false;
   const double t0 = qpcMsNow();
   g_t0 = t0;
   double prevT = 0.0;
@@ -980,6 +1311,16 @@ int main(int argc, char** argv) {
         proxy->PostPresent(nullptr);
       }
     }
+    if (overlay && !ovOpened && t > sec * 333.0) {
+      ovOpened = true;
+      for (bool open : {true, false}) {
+        cfg.dashboardVisible = open;
+        ipc.setConfigForTest(cfg, argv[1]);
+        proxy->Present((SharedTextureHandle_t)hSync);
+        proxy->PostPresent(nullptr);
+      }
+    }
+    g_headScale = overlay && t < sec * 667.0 ? 0.004 : 1.0;
     const M3 head = headAt(t);
     const bool stale = !good && t > sec * 500.0;
     world.draw(headAt(stale ? prevT : t), px);
@@ -987,6 +1328,26 @@ int main(int argc, char** argv) {
     drawMs = qpcMsNow() - t0 - (t - drawMs - kLead);
     hr(km->AcquireSync(0, 100), "sync");
     for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, px.data(), kSize * 4, 0);
+    if (overlay) {
+      const double was = g_headScale;
+      const M3 o = headAt(t - 12.0, (ovRnd() % 2001 / 1000.0 - 1.0) * 0.05 / 57.29578, (ovRnd() % 2001 / 1000.0 - 1.0) * 0.05 / 57.29578);
+      g_headScale = was;
+      for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) ovPose.m[i][j] = o.m[i][j];
+      for (UINT y = 0; y < kSize; y++)
+        for (UINT x = 0; x < kSize; x++) {
+          // windows at tangents -0.35 .. -0.05 / 0 .. 0.25 and 0.1 .. 0.3 / -0.3 .. -0.1, their edges by how far they cover the pixel
+          const float dx = -kLeft + (x + 0.5f) / kSize * (kLeft + kRight), dy = kUp - (y + 0.5f) / kSize * (kUp + kDown);
+          const float wx = o.m[0][0] * dx + o.m[0][1] * dy - o.m[0][2], wy = o.m[1][0] * dx + o.m[1][1] * dy - o.m[1][2],
+                      wz = o.m[2][0] * dx + o.m[2][1] * dy - o.m[2][2];
+          const float a = wz < 0.0f ? wx / -wz : 9.0f, b = wz < 0.0f ? wy / -wz : 9.0f, tpp = (kLeft + kRight) / kSize;
+          auto in = [tpp](float q, float lo, float hi) { return std::clamp((q - lo) / tpp + 0.5f, 0.0f, 1.0f) * std::clamp((hi - q) / tpp + 0.5f, 0.0f, 1.0f); };
+          const float cover = in(a, -0.35f, -0.05f) * in(b, 0.0f, 0.25f) + in(a, 0.1f, 0.3f) * in(b, -0.3f, -0.1f);
+          const uint32_t v = (uint32_t)(cover * 255.0f);
+          opx[(size_t)y * kSize + x] = v << 24 | v << 16 | v << 8 | v;
+        }
+      for (auto& x : ovTex) ctx->UpdateSubresource(x[frames % 3].Get(), 0, nullptr, opx.data(), kSize * 4, 0);
+    }
     km->ReleaseSync(0);
     ctx->Flush();
     IVRDriverDirectModeComponent::SubmitLayerPerEye_t l[2] = {};
@@ -998,6 +1359,14 @@ int main(int argc, char** argv) {
       l[e].flHmdPosePredictionTimeInSecondsFromNow = (opens > 1 && part == 1 ? 0.006f : 0.025f) + (float)extra / 90.0f;
     }
     proxy->SubmitLayer(l);
+    if (overlay) {
+      for (int e = 0; e < 2; e++) {
+        l[e].hTexture = ovSet[e].rSharedTextureHandles[frames % 3];
+        l[e].mHmdPose = ovPose;
+        l[e].flHmdPosePredictionTimeInSecondsFromNow = 0.013f;
+      }
+      proxy->SubmitLayer(l);
+    }
     proxy->Present((SharedTextureHandle_t)hSync);
     proxy->PostPresent(nullptr);
     DriverDirectMode_FrameTiming ft{};
@@ -1011,5 +1380,10 @@ int main(int argc, char** argv) {
   proxy->PostPresent(nullptr);
   printf(good ? "%d frames, all good\n" : "%d frames, the pictures one frame late from %.1f s on\n", frames, sec / 2);
   proxy.reset();  // waits for the writer
+  if (overlay) {
+    const bool ok = !ovWrong && ovKept > 100 && ovTurned > 20;
+    printf("overlay: pose handed on as it was in %u Presents, turned by the test in %u, wrong in %u\nOVERLAY %s\n", ovKept, ovTurned, ovWrong, ok ? "OK" : "FAILED");
+    return ok ? 0 : 1;
+  }
   return 0;
 }
