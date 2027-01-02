@@ -97,6 +97,13 @@ JA = {
     "the check did not finish": "検証が途中で終わりました",
     # the popup for the matrix path
     "Matrix Path Check": "行列命令（matrix）の検証",
+    "Test the matrix path?": "行列命令（matrix）のテストをしますか？",
+    "Check whether the faster way of upscaling works correctly on this GPU (at the first start and after updates).\nIt takes about 30 seconds. In VR, the picture may stutter during the test.\nIf it is cancelled or fails, upscaling stays in compatibility mode.":
+        "このGPUで、行列命令（matrix）の計算が正しく動くか試しますか？\n約30秒かかります（初回と、ドライバなどの更新後に行います）。テスト中はVRの映像がカクつくことがあります。\n中止または失敗のときは、互換モードのまま使えます。",
+    "SteamVR is running now: the picture in VR may stutter even more during the test.":
+        "現在 SteamVR が起動しています。テスト中は VR の映像がさらにカクつくことがあります。",
+    "Test Now": "テストする",
+    "Not Now": "あとで",
     "Checking the matrix path...": "検証中…",
     "Checking whether it works correctly on this GPU. This takes about 30 seconds. In VR, the picture may stutter until it is done.":
         "この GPU で行列命令が正しく動くか確かめています（約 30 秒）。\nVR の使用中は、終わるまで映像がカクつくことがあります。",

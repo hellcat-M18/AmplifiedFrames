@@ -59,11 +59,12 @@ There are two ways of computing the upscaling. Choose one with SR Compute Path i
 - **compatibility**: does not use matrix instructions. Works on most GPUs.
 - **matrix**: uses matrix instructions (`VK_KHR_cooperative_matrix`). The picture quality is almost the same and it is a little faster. On an RX 7800 XT, upscaling took about 2.1 ms, against about 2.5 ms in compatibility mode (1920×1920 → 2712×2712 per eye, both eyes).
 
-With some combinations of GPU and graphics driver, matrix gives wrong results, seen as black squares in the picture for example. **The first start therefore runs a check, and matrix is used only when no problem was found** (about 30 seconds, with a progress bar). The check runs again by itself when the graphics driver, the GPU or the upscaling in this software changed.
+With some combinations of GPU and graphics driver, matrix gives wrong results, seen as black squares in the picture for example. **At the first start, after you confirm, a check runs and matrix is used only when no problem was found** (about 30 seconds, with a progress bar). When the graphics driver, the GPU or the upscaling in this software changed, it offers to run the check again.
 
+- Before an automatic check runs, a dialog asks first. Press Test Now to run the check. Choosing Not Now, Esc or the close button skips it for now and leaves compatibility mode on; the app asks again at the next start. Choosing matrix in the settings starts the check immediately without asking.
 - If SteamVR is running during the check, the switch takes effect from the next start of SteamVR. The picture may stutter during the check.
-- If this software is closed before the check is done, it runs again at the next start.
-- If you cancel it, compatibility mode stays on. Choose matrix in the settings to check again.
+- If this software is closed while a check is running, it asks again at the next start.
+- If you cancel a running check, compatibility mode stays on and the app does not offer the check again by itself. Choose matrix in the settings to check again.
 - Once you choose compatibility yourself, no check starts by itself.
 - When a problem is found, or matrix is not supported or not faster, compatibility mode stays on.
 - When a problem is found, please let us know with the Report Bug button that is shown.

@@ -1165,10 +1165,10 @@ class DashboardWatcher(threading.Thread):
 # Main window
 # ---------------------------------------------------------------------------
 class SrVerifyDialog(ctk.CTkToplevel):
-    """Popup for the matrix path, when the user chooses it or by itself (auto: first start, or something changed): runs the
-    check with a progress bar, then says what it found and switches the setting only when all is well. Closing it early ends
-    the check and changes nothing."""
-    W, H = 460, 230
+    """Popup for the matrix path. Chosen in Options it starts the check at once; by itself (auto: first start, or something
+    changed) it first asks, and only Test Now starts the check. Then it shows a progress bar, says what it found and switches
+    the setting only when all is well. Closing it early ends the check (or the question, before anything ran) and changes nothing."""
+    W, H = 460, 260
 
     def __init__(self, app: "AmplifiedFramesWindow", auto: bool = False):
         super().__init__(app, fg_color=PALETTE["bg_canvas"])
@@ -1203,16 +1203,33 @@ class SrVerifyDialog(ctk.CTkToplevel):
         self.lbl_pct.grid(row=0, column=1, padx=(8, 0))
         self.buttons = ctk.CTkFrame(self, fg_color="transparent")
         self.buttons.grid(row=3, column=0, sticky="e", padx=20, pady=16)
+        if auto:
+            text = tr("Check whether the faster way of upscaling works correctly on this GPU (at the first start and after updates).\nIt takes about 30 seconds. In VR, the picture may stutter during the test.\nIf it is cancelled or fails, upscaling stays in compatibility mode.")
+            if _is_process_running("vrserver.exe"):
+                text += "\n" + tr("SteamVR is running now: the picture in VR may stutter even more during the test.")
+            self.lbl_title.configure(text=tr("Test the matrix path?"))
+            self.lbl_text.configure(text=text)
+            self.row_bar.grid_remove()
+            self._set_buttons((tr("Not Now"), self.close), (tr("Test Now"), self._start_check))
+        else:
+            self._start_check()
+        self.after(50, self._take_focus)
+
+    def _start_check(self):
+        if self.check is not None or not self.winfo_exists():
+            return
+        if self.auto:
+            self.app._append_log("[GPU check] Verifying the matrix path.")
         self.lbl_title.configure(text=tr("Checking the matrix path..."))
         self.lbl_text.configure(text=tr("Checking whether a faster way of upscaling works correctly on this GPU (at the first start and after updates). This takes about 30 seconds. In VR, the picture may stutter until it is done.")
-                                if auto else
+                                if self.auto else
                                 tr("Checking whether it works correctly on this GPU. This takes about 30 seconds. In VR, the picture may stutter until it is done."))
+        self.row_bar.grid()
         self._progress(0.0)
         self._set_buttons((tr("Cancel"), self.close))
-        q = app.msg_q
-        self.check = MatrixCheck(app.cfg, lambda p: q.put(("SR_VERIFY", self, p)),
+        q = self.app.msg_q
+        self.check = MatrixCheck(self.app.cfg, lambda p: q.put(("SR_VERIFY", self, p)),
                                  lambda code, out: q.put(("SR_VERIFY", self, (code, out))))
-        self.after(50, self._take_focus)
 
     def _take_focus(self):
         try:  # not before the window is on screen
@@ -1291,13 +1308,25 @@ class SrVerifyDialog(ctk.CTkToplevel):
             self._finish(tr("Not supported"),
                          tr("This GPU or its graphics driver does not support the matrix path.") + " " + stays)
 
-    def close(self):
-        if self.check:
+    def close(self, app_closing: bool = False):
+        """app_closing=True: the app itself is closing (often SteamVR's end), so a running auto check runs again next start.
+        Otherwise (Cancel, Not Now, Esc, X): a running check's pending flag is cleared, and a confirm-only close keeps it."""
+        if not self.winfo_exists():
+            return
+        if self.check is not None:
             self.check.cancel()
             self.check = None
+            if app_closing:
+                if self.auto:
+                    self.app.cfg["sr_check_pending"] = True
+                    save_config(self.app.cfg)
+            else:
+                self.app.cfg.pop("sr_check_pending", None)
+                save_config(self.app.cfg)
             self.app._append_log("[GPU check] The check of the matrix path was cancelled.")
-            self.app._show_gpu_check()
-        self.app._sr_verify = None
+        if self.app._sr_verify is self:
+            self.app._sr_verify = None
+        self.app._show_gpu_check()
         self.grab_release()
         self.destroy()
 
@@ -2126,7 +2155,6 @@ class AmplifiedFramesWindow(ctk.CTk):
         # the matrix path by itself, also while SteamVR is running; whoever chose compatibility keeps it
         if (code == 0 and not self._sr_verify and self.cfg.get("sr_path") != "matrix" and not self.cfg.get("sr_path_manual")
                 and (MATRIX_DUE in out or self.cfg.get("sr_check_pending"))):
-            self._append_log("[GPU check] Verifying the matrix path.")
             self._sr_verify = SrVerifyDialog(self, auto=True)
             self._show_gpu_check()
 
@@ -2153,6 +2181,8 @@ class AmplifiedFramesWindow(ctk.CTk):
 
     def _on_sr_path_chosen(self, choice: str):
         """compatibility at once; matrix only after SrVerifyDialog found it to work on this GPU."""
+        if self._sr_verify:
+            self._sr_verify.close()  # close any open question or running check before replacing it
         self._sr_reverify = False
         self.cfg["sr_path_manual"] = SR_PATH_LABELS[choice] == "compat"  # no check by itself then
         self.cfg.pop("sr_check_pending", None)
@@ -2437,10 +2467,7 @@ class AmplifiedFramesWindow(ctk.CTk):
 
     def _on_close(self):
         if self._sr_verify:
-            if self._sr_verify.auto and self._sr_verify.check:  # not the user's Cancel, often SteamVR's end: again at the next start
-                self.cfg["sr_check_pending"] = True
-                save_config(self.cfg)
-            self._sr_verify.close()
+            self._sr_verify.close(app_closing=True)
         if _HUD_TEX_DLL is not None:
             try:
                 _HUD_TEX_DLL.af_hud_shutdown()
@@ -2548,9 +2575,12 @@ def _sample_matrix_checks(app: AmplifiedFramesWindow):
     global MatrixCheck, _is_process_running
     real = MatrixCheck, _is_process_running
 
+    made: list = []
+
     class Sample:
         def __init__(self, cfg, progress, done):
             self.progress, self.done, self.cancelled = progress, done, False
+            made.append(self)
 
         def cancel(self):
             self.cancelled = True
@@ -2572,6 +2602,7 @@ def _sample_matrix_checks(app: AmplifiedFramesWindow):
 
     MatrixCheck, _is_process_running = Sample, lambda name: False
     play.store = store
+    play.made = made
     try:
         yield play
     finally:
@@ -2628,6 +2659,20 @@ def run_screenshots(out_dir: Path) -> int:
                 globals()["_is_process_running"] = real
                 app.cfg["sr_path"] = "compat"
                 app._on_gpu_check_done(0, "Sample GPU" + MATRIX_DUE)
+                _pump(app, 0.3)
+                _save_hwnd_png(ctypes.windll.user32.GetParent(app._sr_verify.winfo_id()), out / "matrix_confirm.png")
+                app._sr_verify.close()
+                real_proc = globals()["_is_process_running"]
+                globals()["_is_process_running"] = lambda name: True
+                try:
+                    app._on_gpu_check_done(0, "Sample GPU" + MATRIX_DUE)
+                    _pump(app, 0.3)
+                    _save_hwnd_png(ctypes.windll.user32.GetParent(app._sr_verify.winfo_id()), out / "matrix_confirm_steamvr.png")
+                    app._sr_verify.close()
+                finally:
+                    globals()["_is_process_running"] = real_proc
+                app._on_gpu_check_done(0, "Sample GPU" + MATRIX_DUE)
+                app._sr_verify.buttons.winfo_children()[-1].invoke()  # Test Now
                 app._sr_verify.on_message(0.42)
                 _pump(app, 0.3)
                 _save_hwnd_png(ctypes.windll.user32.GetParent(app._sr_verify.winfo_id()), out / "matrix_auto.png")
@@ -2650,7 +2695,7 @@ def run_screenshots(out_dir: Path) -> int:
 
 
 def _selftest_auto_matrix(app: AmplifiedFramesWindow, play, saved):
-    """The check that starts by itself: when it does, and that it leaves the user's choice alone."""
+    """The check that starts by itself: when it asks, and that it leaves the user's choice alone."""
     global _is_process_running
     due = "Sample GPU: checking\nSample GPU" + MATRIX_DUE
 
@@ -2658,17 +2703,106 @@ def _selftest_auto_matrix(app: AmplifiedFramesWindow, play, saved):
         play.store(state)
         app._sr_verify.on_message((0, "Sample GPU: matrix " + state))
 
-    # first start or something changed: at once, once, and matrix when all is well; the same while SteamVR is running
+    def raw() -> dict:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+    def keys() -> dict:
+        r = raw()
+        return {k: r.get(k) for k in ("sr_path", "sr_path_manual", "sr_check_pending")}
+
+    def assert_confirm(dlg):
+        app.update()
+        assert dlg and app._sr_verify is dlg and dlg.auto and dlg.check is None and not dlg.row_bar.winfo_ismapped()
+        assert len(dlg.buttons.winfo_children()) == 2 and dlg.buttons.winfo_children()[-1].cget("text") == "Test Now"
+
+    def reset_compat():
+        if app._sr_verify:
+            app._sr_verify.close(app_closing=True)
+        app._sr_reverify = False
+        app.var_sr_path.set("compatibility")
+        app._on_sr_path_chosen("compatibility")  # clears sr_check_pending and sets sr_path_manual
+        app.cfg["sr_path_manual"] = False
+        save_config(app.cfg)
+
+    def close_app_via_steamvr() -> list:
+        ended, real = [], (app.destroy, app.stop_ev)
+        app.destroy, app.stop_ev = lambda: ended.append(1), threading.Event()
+        try:
+            app.msg_q.put(("STEAMVR_QUIT", None, True))
+            app._poll_queue()
+        finally:
+            app.destroy, app.stop_ev = real
+        return ended
+
+    # first start or something changed: asks first, and once Test Now is pressed it runs once and matrix when all is well;
+    # the same while SteamVR is running
     for steamvr in (False, True):
         _is_process_running = lambda name: steamvr  # _sample_matrix_checks puts the real one back
+        reset_compat()
         play.store("")  # another graphics driver
         app._on_gpu_check_done(0, due)
         dlg = app._sr_verify
-        assert dlg.auto and dlg.check and "first start" in dlg.lbl_text.cget("text") and saved("sr_path") == "compat"
+        assert_confirm(dlg)
+        assert ("SteamVR" in dlg.lbl_text.cget("text")) == steamvr
+        # Not Now starts nothing and leaves the config untouched (no cancel log): asked again next time
+        before = keys()
+        log_before, made_before = app.txt_log.get("1.0", "end"), len(play.made)
+        not_now = dlg.buttons.winfo_children()[0]
+        assert not_now.cget("text") == "Not Now"
+        not_now.invoke()
+        app.update()
+        assert app._sr_verify is None and not dlg.winfo_exists() and keys() == before
+        assert "cancelled" not in app.txt_log.get("1.0", "end")[len(log_before):] and len(play.made) == made_before
+        # a second _on_gpu_check_done while the confirm dialog is open keeps the same dialog and starts nothing
+        app._on_gpu_check_done(0, due)
+        dlg = app._sr_verify
+        assert_confirm(dlg)
+        app._on_gpu_check_done(0, due)
+        assert app._sr_verify is dlg
+        assert_confirm(dlg)
+        # X (the WM_DELETE_WINDOW protocol handler) and Escape each close the question cleanly
+        log_before, made_before = app.txt_log.get("1.0", "end"), len(play.made)
+        dlg.tk.eval(str(dlg.tk.call("wm", "protocol", dlg._w, "WM_DELETE_WINDOW")))
+        app.update()
+        assert app._sr_verify is None and not dlg.winfo_exists() and keys() == before
+        assert "cancelled" not in app.txt_log.get("1.0", "end")[len(log_before):] and len(play.made) == made_before
+        app._on_gpu_check_done(0, due)
+        dlg = app._sr_verify
+        assert_confirm(dlg)
+        log_before, made_before = app.txt_log.get("1.0", "end"), len(play.made)
+        dlg.focus_force()  # a key press goes to the focused window, as the modal popup has in real use
+        _pump(app, 0.06)
+        dlg.event_generate("<Escape>")
+        _pump(app, 0.05)
+        assert app._sr_verify is None and not dlg.winfo_exists() and keys() == before
+        assert "cancelled" not in app.txt_log.get("1.0", "end")[len(log_before):] and len(play.made) == made_before
+        # a closed confirm dialog ignores _start_check and late results
+        dlg._start_check()
+        assert len(play.made) == made_before
+        play.store("ok")
+        app.msg_q.put(("SR_VERIFY", dlg, (0, "late")))
+        app._poll_queue()
+        assert app._sr_verify is None and saved("sr_path") == "compat"
+        # Test Now: starts one MatrixCheck with the progress bar and Cancel; further _start_check calls are no-ops
+        reset_compat()
+        play.store("")
+        app._on_gpu_check_done(0, due)
+        dlg = app._sr_verify
+        assert_confirm(dlg)
+        log_before, made_before = app.txt_log.get("1.0", "end"), len(play.made)
+        dlg.buttons.winfo_children()[-1].invoke()
+        dlg._start_check()
+        dlg._start_check()
+        dlg.update()
+        assert dlg.check and dlg.check is play.made[-1] and len(play.made) == made_before + 1
+        assert app.txt_log.get("1.0", "end")[len(log_before):].count("Verifying the matrix path.") == 1
+        assert dlg.row_bar.winfo_ismapped() and dlg.lbl_title.cget("text") == "Checking the matrix path..."
+        assert len(dlg.buttons.winfo_children()) == 1 and dlg.buttons.winfo_children()[0].cget("text") == "Cancel"
         for _ in range(12):
             dlg.on_message(0.5)
         app._on_gpu_check_done(0, due)
         assert app._sr_verify is dlg and not dlg.check.cancelled
+        old_done = dlg
         finish("ok")
         assert saved("sr_path") == "matrix" and ("restart SteamVR" in dlg.lbl_text.cget("text")) == steamvr
         dlg.close()
@@ -2678,40 +2812,125 @@ def _selftest_auto_matrix(app: AmplifiedFramesWindow, play, saved):
         app.var_sr_path.set("compatibility")  # as the menu does
         app._on_sr_path_chosen("compatibility")
         assert saved("sr_path") == "compat"
-        play("ok").close()
-        assert saved("sr_path") == "matrix"
+        new_dlg = play(None)  # a newer manual check running; a late result from the old dialog must not touch it
+        app.msg_q.put(("SR_VERIFY", old_done, (0, "Sample GPU: matrix wrong")))
+        app._poll_queue()
+        assert app._sr_verify is new_dlg and new_dlg.check and not new_dlg.check.cancelled and saved("sr_path") == "compat"
+        new_dlg.close()
     _is_process_running = lambda name: False
-    # the app ends during the check (with SteamVR, for example): again at the next start, until there is a result
+    # the reverify hint hidden while the confirm dialog is open appears after Not Now closes it
+    reset_compat()
+    app.var_sr_path.set("matrix")
+    app.cfg["sr_path"] = "matrix"
+    save_config(app.cfg)
+    play.store("")  # the stored result no longer fits
+    app._on_gpu_check_done(0, due)
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    assert app._sr_reverify and "updated" not in app.lbl_gpu_check.cget("text")
+    dlg.buttons.winfo_children()[0].invoke()  # Not Now
+    app.update()
+    assert app._sr_verify is None and "updated" in app.lbl_gpu_check.cget("text")
+    reset_compat()
+    # the app ends while still asking: nothing was cancelled and nothing is pending, yet the next start asks again (MATRIX_DUE)
     play.store("")
     app._on_gpu_check_done(0, due)
-    check, ended, real = app._sr_verify.check, [], (app.destroy, app.stop_ev)
-    app.destroy, app.stop_ev = lambda: ended.append(1), threading.Event()
-    try:
-        app.msg_q.put(("STEAMVR_QUIT", None, True))
-        app._poll_queue()
-    finally:
-        app.destroy, app.stop_ev = real
-    assert ended and check.cancelled and app._sr_verify is None and saved("sr_check_pending")
-    app.after(100, app._poll_queue)
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    assert close_app_via_steamvr()
+    assert app._sr_verify is None and "sr_check_pending" not in raw()
+    # the app ends during the check (with SteamVR, for example): again at the next start, until there is a result
+    app._on_gpu_check_done(0, due)
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    dlg._start_check()
+    check = dlg.check
+    assert close_app_via_steamvr()
+    assert check.cancelled and app._sr_verify is None and saved("sr_check_pending")
     play.store("failed", "the check did not finish")
     app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
-    assert app._sr_verify
+    assert_confirm(app._sr_verify)  # sr_check_pending asks first too
+    app._sr_verify._start_check()
     finish("wrong")
-    assert saved("sr_path") == "compat" and "sr_check_pending" not in load_config()
+    assert saved("sr_path") == "compat" and "sr_check_pending" not in raw()
     app._sr_verify.close()
-    # cancelled by the user: not again by itself
+    # pending true + Test Now + user Cancel: pending is cleared and it does not prompt again on its own
+    reset_compat()
+    app.cfg["sr_check_pending"] = True
+    save_config(app.cfg)
     play.store("")
-    app._on_gpu_check_done(0, due)
-    app._sr_verify.close()
+    app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    dlg.buttons.winfo_children()[-1].invoke()  # Test Now
+    check = dlg.check
+    assert check
+    dlg.buttons.winfo_children()[0].invoke()  # Cancel
+    app.update()
+    assert check.cancelled and app._sr_verify is None and "sr_check_pending" not in raw() and saved("sr_path") == "compat"
     play.store("failed", "the check did not finish")
     app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
     assert app._sr_verify is None
+    # pending true + the app closes during the running check: pending stays true
+    reset_compat()
+    app.cfg["sr_check_pending"] = True
+    save_config(app.cfg)
+    play.store("")
+    app._on_gpu_check_done(0, due)
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    dlg._start_check()
+    check = dlg.check
+    assert close_app_via_steamvr()
+    assert check.cancelled and app._sr_verify is None and saved("sr_check_pending")
+    # pending true + Not Now: pending stays true, and the next check without MATRIX_DUE opens confirm again
+    app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    dlg.buttons.winfo_children()[0].invoke()  # Not Now
+    app.update()
+    assert app._sr_verify is None and saved("sr_check_pending")
+    app._on_gpu_check_done(0, "Sample GPU: up to date (sr compat, matrix failed)")
+    dlg = app._sr_verify
+    assert_confirm(dlg)
+    dlg.focus_force()
+    _pump(app, 0.06)
+    dlg.event_generate("<Escape>")  # Esc in confirm also leaves an old pending flag alone
+    _pump(app, 0.05)
+    assert app._sr_verify is None and saved("sr_check_pending")
+    # choosing compatibility while an auto confirm is open closes the question and keeps compatibility + manual
+    reset_compat()
+    app.cfg["sr_check_pending"] = True
+    save_config(app.cfg)
+    play.store("")
+    app._on_gpu_check_done(0, due)
+    old = app._sr_verify
+    assert_confirm(old)
+    app.var_sr_path.set("compatibility")  # as the menu does
+    app._on_sr_path_chosen("compatibility")
+    assert app._sr_verify is None and not old.winfo_exists()
+    assert saved("sr_path") == "compat" and saved("sr_path_manual") and "sr_check_pending" not in raw()
+    # choosing matrix while an auto confirm is open closes it and leaves exactly one running manual dialog
+    reset_compat()
+    app._on_gpu_check_done(0, due)
+    old = app._sr_verify
+    assert_confirm(old)
+    made_before = len(play.made)
+    app._on_sr_path_chosen("matrix")
+    new = app._sr_verify
+    assert new and new is not old and not new.auto and new.check is not None and not old.winfo_exists()
+    assert len(play.made) == made_before + 1 and saved("sr_path") == "compat"
     # compatibility chosen by the user stays; choosing matrix lifts that
     app._on_sr_path_chosen("compatibility")
     app._on_gpu_check_done(0, due)
-    assert app._sr_verify is None and saved("sr_path_manual") and saved("sr_path") == "compat"
+    assert app._sr_verify is None and not new.winfo_exists() and saved("sr_path_manual") and saved("sr_path") == "compat"
     play("ok").close()
     assert not saved("sr_path_manual") and saved("sr_path") == "matrix"
+    # manual choice of matrix still starts at once without asking
+    app.cfg["sr_path"] = "compat"
+    app._on_sr_path_chosen("matrix")
+    assert app._sr_verify and not app._sr_verify.auto and app._sr_verify.check is not None
+    app._sr_verify.close()
 
 
 def run_selftest() -> int:
