@@ -36,6 +36,28 @@ DEFAULT_MODELS = [
 SDK_LICENSES = Path(r"C:\Program Files (x86)\Windows Kits\10\Licenses\10.0.26100.0")
 
 
+# The shaders have their own builds; the driver's build only copies what is there (2027-01-03: a package without the
+# shader the new driver needs, and no error anywhere). Build folder, folder in the driver, sources.
+SHADERS = [
+    ("fgvk", "fg_vk_spv", ["engine/core/native_fg_shaders.h", "fg/vulkan/gen_fg_vk_spv.py"]),
+    ("vkw", "kern_vk_spv", ["sr/vulkan/kern_vk.hlsl"]),
+]
+
+
+def check_shaders(driver: Path):
+    for build, name, sources in SHADERS:
+        def files(d: Path) -> dict:
+            return {p.relative_to(d).as_posix(): p for p in d.rglob("*.spv")}
+
+        built, packed = files(ROOT / "build" / build / "spv"), files(driver / "bin" / "win64" / name)
+        newest = max((p.stat().st_mtime for p in built.values()), default=0)
+        if newest < max((ROOT / s).stat().st_mtime for s in sources):
+            raise SystemExit(f"Shaders older than their source: cmake --build build/{build} --config Release")
+        if any(k not in packed or p.read_bytes() != packed[k].read_bytes() for k, p in built.items()):
+            raise SystemExit(f"{name} in {driver} is not what build/{build} made: "
+                             "delete build/Release/driver_amplified_frames.dll and build amplified_driver again")
+
+
 def copy_licenses(py_dir: Path):
     """licenses/: the Python packages, Tcl/Tk and the Windows SDK (dxcompiler.dll, dxil.dll), plus our own notices."""
     out = DIST / "licenses"
@@ -82,6 +104,8 @@ def main():
             "Run: cmake --build build --config Release --target AmplifiedFrames"
         )
 
+    if (ROOT / "dist" / "driver_amplified_frames").exists():
+        check_shaders(ROOT / "dist" / "driver_amplified_frames")
     DIST.mkdir(parents=True, exist_ok=True)
     dst_exe = DIST / "AmplifiedFrames.exe"
     try:

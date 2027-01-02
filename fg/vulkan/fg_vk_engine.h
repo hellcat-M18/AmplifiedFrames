@@ -323,6 +323,7 @@ class FgVkEngine {
     P_REF_STEM, P_REF_TAIL,
     P_COMPOSITE, P_VERIFY_OUT,
     P_WB_MS,
+    P_COMPOSITE_ONCE,
     P_N
   };
 
@@ -445,7 +446,15 @@ class FgVkEngine {
     waitSlot(slot);
   }
 
-  int addExternalSet(VkImageView ringView[2][2], VkImageView outView[2], uint32_t outW, uint32_t outH) {
+  /** SR once per app frame: what the composite needs to move the upscaled real frames instead of the ring's. */
+  struct Once {
+    float prevUv[2][8];  // per eye: uv in the current pose -> uv in the previous frame as it was drawn (h22 = 1)
+    bool turned = false;  // the ring's previous frame was turned to the current pose, its alpha 0 where that found nothing
+    uint32_t w = 0, h = 0;  // the real and the generated frames' size (recordInto's outW, outH: the ring's, which FG reads)
+  };
+  /** realView (the upscaled real frames, outW x outH, by parity as the ring): the set of a composite with Once. */
+  int addExternalSet(VkImageView ringView[2][2], VkImageView outView[2], uint32_t outW, uint32_t outH,
+                     VkImageView (*realView)[2] = nullptr) {
     ExtSet es;
     es.alive = true;
     es.ow = outW;
@@ -460,12 +469,21 @@ class FgVkEngine {
           {{0, pyrTex.mipViews[0]}, {1, pyrTex.mipViews[1]}, {2, pyrTex.mipViews[2]},
            {3, pyrTex.mipViews[3]}, {4, pyrTex.mipViews[4]}},
           true, false, false);
-      es.dsComposite[par] = makeTexSet(
-          {{0, ringView[0][prevI]}, {1, ringView[0][curI]},
-           {2, ringView[e1][prevI]}, {3, ringView[e1][curI]},
-           {4, flowGridTex[0].srvView}, {5, flowDeltaS2[0].srvView}, {6, maskDeltaS2[0].srvView}},
-          {{0, outView[0]}, {1, outView[e1]}},
-          true, true, false);
+      if (realView)
+        es.dsComposite[par] = makeTexSet(
+            {{0, realView[0][prevI]}, {1, realView[0][curI]},
+             {2, realView[e1][prevI]}, {3, realView[e1][curI]},
+             {4, flowGridTex[0].srvView}, {5, flowDeltaS2[0].srvView}, {6, maskDeltaS2[0].srvView},
+             {7, ringView[0][prevI]}, {8, ringView[e1][prevI]}},
+            {{0, outView[0]}, {1, outView[e1]}},
+            true, true, false);
+      else
+        es.dsComposite[par] = makeTexSet(
+            {{0, ringView[0][prevI]}, {1, ringView[0][curI]},
+             {2, ringView[e1][prevI]}, {3, ringView[e1][curI]},
+             {4, flowGridTex[0].srvView}, {5, flowDeltaS2[0].srvView}, {6, maskDeltaS2[0].srvView}},
+            {{0, outView[0]}, {1, outView[e1]}},
+            true, true, false);
     }
     for (size_t i = 0; i < extSets.size(); i++) {
       if (!extSets[i].alive) {
@@ -486,8 +504,8 @@ class FgVkEngine {
   }
 
   void recordInto(VkCommandBuffer cmd, int slot, int parity, bool ingest, float alpha, bool doComposite, int pair,
-                  int extSet, uint32_t outW, uint32_t outH, bool recordTimestamps = false) {
-    recordImpl(cmd, slot, parity, ingest, alpha, doComposite, pair, extSet, outW, outH, recordTimestamps);
+                  int extSet, uint32_t outW, uint32_t outH, bool recordTimestamps = false, const Once* once = nullptr) {
+    recordImpl(cmd, slot, parity, ingest, alpha, doComposite, pair, extSet, outW, outH, recordTimestamps, once);
   }
 
   static void memBarrier(VkCommandBuffer cmd) {
@@ -838,6 +856,7 @@ class FgVkEngine {
         "RefineUpStem", "RefineBody1OutTail",
         "NativeComposite", "VerifyFlowMask",
         "WarpBicorrMs",
+        "NativeCompositeOnce",
     };
     for (int i = 0; i < P_N; i++) {
       auto code = readFile(cfg.spvDir + "/" + kNames[i] + ".spv");
@@ -1083,7 +1102,7 @@ class FgVkEngine {
   }
 
   void recordImpl(VkCommandBuffer cmd, int slot, int parity, bool ingest, float alpha, bool doComposite, int pair,
-                  int extSet, uint32_t outW, uint32_t outH, bool recordTs) {
+                  int extSet, uint32_t outW, uint32_t outH, bool recordTs, const Once* once = nullptr) {
     lastBarriers = 0;
     uint32_t E = (uint32_t)cfg.eyes;
     uint32_t q0 = (uint32_t)slot * 6;
@@ -1312,7 +1331,13 @@ class FgVkEngine {
     if (doComposite) {
       uint32_t k[16] = {(uint32_t)W, (uint32_t)H, outW, outH,
                         f2u(rule), f2u(alpha), f2u(model.upMaskBias), 0, 0, 0, 0, 0, 0, 0, 0, 0};
-      dispatch(cmd, P_COMPOSITE, cmpDs, k, (outW + 7) / 8, (outH + 7) / 8, E);
+      if (!once) dispatch(cmd, P_COMPOSITE, cmpDs, k, (outW + 7) / 8, (outH + 7) / 8, E);
+      for (uint32_t e = 0; once && e < E; e++) {  // eye by eye: the homography is the eye's own
+        k[2] = once->w, k[3] = once->h;
+        k[7] = (once->turned ? 1u : 0u) | e << 1;
+        for (int i = 0; i < 8; i++) k[8 + i] = f2u(once->prevUv[e][i]);
+        dispatch(cmd, P_COMPOSITE_ONCE, cmpDs, k, (once->w + 7) / 8, (once->h + 7) / 8, 1, e + 1 == E);
+      }
     }
     if (recordTs) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q0 + 5);
 

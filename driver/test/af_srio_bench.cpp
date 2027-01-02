@@ -652,7 +652,7 @@ int main(int argc, char** argv) {
 
     // the driver's Present in sr mode
     const double c0 = nowMs();
-    bool ok = bridge.ensureOutputSize(&fake, w, h, (uint32_t)fmt, 1, 0, outW, outH);
+    bool ok = bridge.ensureOutputSize(&fake, w, h, (uint32_t)fmt, 1, 0, outW, outH, 1);  // SR also at 1x
     vr::SharedTextureHandle_t outH2[2] = {0, 0};
     if (ok) {
       bridge.setNoWait(true);

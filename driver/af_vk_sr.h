@@ -6,6 +6,8 @@
 //   FG only (Vulkan):    wait v1 -> FG (ring -> out) -> signal v2
 //   FG + SR (Vulkan):    wait v1 -> FG (ring -> mid) -> memBarrier -> SR (mid -> out) -> signal v2
 //   SR only (Vulkan):    wait v1 -> SR (ring -> out) -> signal v2
+//   SR once (2027-01-03): wait v1 -> SR (ring[cur] -> real[cur]) -> FG (flow from the ring; real -> out) -> signal v2;
+//                        without FG: SR (ring[cur] -> real[cur]). The real frame is real[cur] itself.
 //   FG(D3D12)+SR(Vk):    wait fgSem(midVal) -> SR (mid -> out) -> signal v2
 //
 // Errors throw std::runtime_error.
@@ -47,9 +49,11 @@ class VkSr {
 
   /** Imports one bridge slot's textures (NT handles, not taken) for w x h -> outW x outH; -1 when the format is not
    *  RGBA8 / BGRA8. mid (optional): FG output at w x h (with SHADER_RESOURCE | UNORDERED_ACCESS) used when FG+SR runs
-   *  or when submit() is called with parity == 2. */
+   *  or when submit() is called with parity == 2. real (optional, instead of mid): the upscaled real frames, outW x outH,
+   *  by parity; the set then runs SR once per app frame: submit() writes real[e][parity] instead of out[e], submitFg(thenSr)
+   *  does that first and then makes the generated frame in out[e] from real[e][0..1] (real[e][parity ^ 1]: the last one). */
   int addSet(HANDLE ring[2][2], HANDLE out[2], uint32_t w, uint32_t h, uint32_t outW, uint32_t outH, DXGI_FORMAT fmt,
-             HANDLE mid[2] = nullptr);
+             HANDLE mid[2] = nullptr, HANDLE (*real)[2] = nullptr);
   void releaseSet(int set);
 
   /** Queues one SR frame: waits waitValue (or fgWaitValue on fgFence when non-zero), upscales ring[e][parity] (or
@@ -59,9 +63,15 @@ class VkSr {
 
   /** Queues one FG frame (and optionally SR right after in the SAME command buffer and submit): waits waitValue on
    *  the shared fence, runs FG into out[e] (or mid[e] when thenSr), optionally runs SR mid[e] -> out[e], signals
-   *  signalValue. */
+   *  signalValue. once (sets with real only): per eye the homography uv in the current pose -> uv in real[e][parity ^ 1],
+   *  and whether ring[e][parity ^ 1] was turned to the current pose (its alpha then 0 where there was nothing to take). */
+  struct Once {
+    float prevUv[2][8] = {{1, 0, 0, 0, 1, 0, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0}};
+    bool turned = false;
+  };
   bool submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64_t signalValue, bool thenSr,
-                const float m[2][9], bool reset, float jx = 0.0f, float jy = 0.0f, float rcas = 0.0f);
+                const float m[2][9], bool reset, float jx = 0.0f, float jy = 0.0f, float rcas = 0.0f,
+                const Once* once = nullptr);
 
   void waitIdle();
   /** GPU ms of the last completed frame per mode (0 when not known yet). */

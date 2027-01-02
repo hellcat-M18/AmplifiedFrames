@@ -367,7 +367,7 @@ void D3D12Stage::shutdown() {
 
 std::shared_ptr<D3D12Stage::Target> D3D12Stage::open(HANDLE ring[2][2], HANDLE out[2], uint32_t w, uint32_t h,
                                                    uint32_t outW, uint32_t outH, DXGI_FORMAT viewFmt, HANDLE mid[2],
-                                                   int sr) {
+                                                   int sr, HANDLE (*real)[2]) {
   if (!ready_) return nullptr;
   auto t = std::make_shared<Target>();
   t->w = w;
@@ -390,6 +390,7 @@ std::shared_ptr<D3D12Stage::Target> D3D12Stage::open(HANDLE ring[2][2], HANDLE o
     const HANDLE self = GetCurrentProcess();
     for (int p = 0; p < 2; p++) DuplicateHandle(self, ring[e][p], self, &t->ringNt[e][p], 0, FALSE, DUPLICATE_SAME_ACCESS);
     DuplicateHandle(self, out[e], self, &t->outNt[e], 0, FALSE, DUPLICATE_SAME_ACCESS);
+    for (int p = 0; real && p < 2; p++) DuplicateHandle(self, real[e][p], self, &t->realNt[e][p], 0, FALSE, DUPLICATE_SAME_ACCESS);
     if (mid && mid[e]) {
       if (FAILED(hr = dev_->OpenSharedHandle(mid[e], IID_PPV_ARGS(&t->mid[e])))) {
         log("D3D12Stage: OpenSharedHandle(mid %d) failed 0x%08lx", e, (unsigned long)hr);
@@ -398,26 +399,7 @@ std::shared_ptr<D3D12Stage::Target> D3D12Stage::open(HANDLE ring[2][2], HANDLE o
       DuplicateHandle(self, mid[e], self, &t->midNt[e], 0, FALSE, DUPLICATE_SAME_ACCESS);
     }
   }
-  // sr + downscale: out is smaller than 2x (down to 1x), so a 2x SR writes 2w x 2h textures of our own
   const bool down = t->sr && (outW < 2 * w || outH < 2 * h);
-  if (down) {
-    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rd.Width = 2ull * w;
-    rd.Height = 2u * h;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
-    rd.Format = viewFmt;
-    rd.SampleDesc.Count = 1;
-    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    for (int e = 0; e < 2; e++)
-      if (FAILED(hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                    IID_PPV_ARGS(&t->sr2[e])))) {
-        log("D3D12Stage: SR 2x texture %ux%u failed 0x%08lx", 2 * w, 2 * h, (unsigned long)hr);
-        return nullptr;
-      }
-  }
   D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 14, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   if (FAILED(hr = dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&t->heap)))) {
     log("D3D12Stage: CreateDescriptorHeap failed 0x%08lx", (unsigned long)hr);
@@ -438,14 +420,43 @@ std::shared_ptr<D3D12Stage::Target> D3D12Stage::open(HANDLE ring[2][2], HANDLE o
     dev_->CreateShaderResourceView(t->ring[e][1].Get(), &sd, at(e * 3 + 1));
     dev_->CreateUnorderedAccessView(t->out[e].Get(), nullptr, &ud, at(e * 3 + 2));
   }
-  if (down) {
-    dev_->CreateShaderResourceView(t->sr2[0].Get(), &sd, at(6));
-    dev_->CreateShaderResourceView(t->sr2[1].Get(), &sd, at(7));
-    dev_->CreateShaderResourceView(t->sr2[1].Get(), &sd, at(8));
-  }
   log("D3D12Stage: opened in %ux%u out %ux%u fmt=%u%s%s%s", w, h, outW, outH, (unsigned)viewFmt, t->sr ? " sr" : "",
-      t->mid[0] ? " (+mid)" : "", down ? " (SR 2x, then resampled)" : "");
+      t->once() ? " once" : t->mid[0] ? " (+mid)" : "", down ? " (out under 2x)" : "");
   return t;
+}
+
+/** The 2w x 2h textures a 2x D3D12 SR engine writes when out is smaller (down to 1x). Made at its first frame (2027-01-02):
+ *  the Vulkan SR writes out at any scale and never needs them, and at 1x they are the largest textures here. */
+bool D3D12Stage::ensureSr2(Target& t) {
+  if (t.sr2[1] || !t.sr || (t.outW >= 2 * t.w && t.outH >= 2 * t.h)) return true;
+  D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC rd{};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  rd.Width = 2ull * t.w;
+  rd.Height = 2u * t.h;
+  rd.DepthOrArraySize = 1;
+  rd.MipLevels = 1;
+  rd.Format = t.viewFmt;
+  rd.SampleDesc.Count = 1;
+  rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  ComPtr<ID3D12Resource> tex[2];
+  for (auto& x : tex)
+    if (const HRESULT hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&x)); FAILED(hr)) {
+      log("D3D12Stage: SR 2x texture %ux%u failed 0x%08lx", 2 * t.w, 2 * t.h, (unsigned long)hr);
+      return false;
+    }
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+  sd.Format = t.viewFmt;
+  sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.Texture2D.MipLevels = 1;
+  for (int i = 0; i < 3; i++) {
+    auto h = t.heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T)(6 + i) * incr_;
+    dev_->CreateShaderResourceView(tex[std::min(i, 1)].Get(), &sd, h);
+  }
+  for (int e = 0; e < 2; e++) t.sr2[e] = tex[e];
+  return true;
 }
 
 namespace {
@@ -675,14 +686,15 @@ bool D3D12Stage::ensureVkSet(Target& t) {
   if (t.vkSet >= 0 && t.vkGen == vkGen_) return true;
   if (t.vkGen == vkGen_ && t.vkSet == -2) return false;
   const auto t0 = std::chrono::steady_clock::now();
-  t.vkSet = vk_->addSet(t.ringNt, t.outNt, t.w, t.h, t.outW, t.outH, t.viewFmt, t.midNt[0] ? t.midNt : nullptr);
+  t.vkSet = vk_->addSet(t.ringNt, t.outNt, t.w, t.h, t.outW, t.outH, t.viewFmt, t.midNt[0] ? t.midNt : nullptr,
+                        t.once() ? t.realNt : nullptr);
   t.vkGen = vkGen_;
   if (t.vkSet < 0) {
     t.vkSet = -2;
     return false;
   }
   log("D3D12Stage: Vulkan set %d for %ux%u -> %ux%u%s in %.2f s", t.vkSet, t.w, t.h, t.outW, t.outH,
-      t.midNt[0] ? " (+mid)" : "",
+      t.once() ? " (SR once)" : t.midNt[0] ? " (+mid)" : "",
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   return true;
 }
@@ -696,7 +708,11 @@ bool D3D12Stage::interpolateVk(Target& t, int parity, float alpha, uint64_t wait
       dropFgLocked();
       return false;
     }
-    const bool ok = vk_->submitFg(t.vkSet, parity, alpha, waitValue, signalValue, thenSr, srM_, srReset_, srJx_, srJy_, srRcas_);
+    VkSr::Once once;
+    memcpy(once.prevUv, oncePrevUv_, sizeof once.prevUv);
+    once.turned = onceTurned_;
+    const bool ok = vk_->submitFg(t.vkSet, parity, alpha, waitValue, signalValue, thenSr, srM_, srReset_, srJx_, srJy_, srRcas_,
+                                  t.once() ? &once : nullptr);
     lastSubmittedSr_ = ok && thenSr;
     if (ok && thenSr) srReset_ = false;
     static thread_local unsigned n = 0;
@@ -716,8 +732,9 @@ bool D3D12Stage::interpolateVk(Target& t, int parity, float alpha, uint64_t wait
 bool D3D12Stage::interpolate(Target& t, int parity, float alpha, uint64_t waitValue, uint64_t signalValue) {
   lastSubmittedSr_ = false;
   if (!ready_ || fgState_ != 2) return false;
-  const bool thenSr = t.mid[0] != nullptr;
+  const bool thenSr = t.mid[0] != nullptr || t.once();
   if (thenSr && srState_ != 2) return false;
+  if (t.once() && !(fgIsVk_ && srIsVk_)) return false;  // the bridge makes a target without it (ensureOutputSize)
   if (fgIsVk_) {
     if (thenSr && !srIsVk_) {
       log("D3D12Stage: D3D12 SR paired with Vulkan FG; reloading FG on D3D12");
@@ -885,6 +902,11 @@ void D3D12Stage::setSrMotion(const float m[2][9], bool reset, float jx, float jy
   srJx_ = jx;
   srJy_ = jy;
   srRcas_ = rcas;
+}
+
+void D3D12Stage::setOncePrev(const float prevUv[2][8], bool turned) {
+  memcpy(oncePrevUv_, prevUv, sizeof oncePrevUv_);
+  onceTurned_ = turned;
 }
 
 void D3D12Stage::startSr(const std::string& srDir) {
@@ -1091,6 +1113,7 @@ bool D3D12Stage::submitSr(Target& t, int inIdx, uint64_t signalValue) {
   try {
     if (srIsVk_) return false;  // Vulkan SR uses upscaleVk (via vkFgFence_ when called after FG)
     if (srIsDisp_) return submitDisp(t, inIdx, signalValue);
+    if (!ensureSr2(t)) return false;
     return srIsUnet_ ? submitSrEngine(*srUnet_, t, inIdx, signalValue)
                      : submitSrEngine(*sr_, t, inIdx, signalValue);
   } catch (std::exception& e) {
@@ -1119,13 +1142,15 @@ bool D3D12Stage::upscaleRing(Target& t, int parity, uint64_t waitValue, uint64_t
   lastSubmittedSr_ = false;
   if (!ready_ || srState_ != 2) return false;
   if (!t.sr || t.outW < t.w || t.outH < t.h) return false;
+  if (t.once() && !srIsVk_) return false;
   // 12/19 Vulkan kern SR: any scale, no D3D12 work (the Vulkan queue waits and signals the shared fence)
   if (srIsVk_) {
     const bool ok = upscaleVk(t, parity, waitValue, signalValue);  // straight to out at any scale (mid unused)
     lastSubmittedSr_ = ok;
     return ok;
   }
-  if (!srIsDisp_ && !t.sr2[0] && (t.outW != t.w * 2 || t.outH != t.h * 2)) return false;  // DispUNet: any scale
+  const bool down = t.outW < t.w * 2 || t.outH < t.h * 2;
+  if (!srIsDisp_ && !down && (t.outW != t.w * 2 || t.outH != t.h * 2)) return false;  // DispUNet: any scale
   if (FAILED(q_->Wait(fence12_.Get(), waitValue))) return false;
   // the queue now waits for waitValue: signal even when SR could not be queued (signalling never moves the fence
   // backwards here, it runs after the wait), so the D3D11 side never waits for nothing

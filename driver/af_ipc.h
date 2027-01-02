@@ -35,8 +35,8 @@ struct DriverConfig {
   float srRcas = 0.0f;  // sr: user-requested additive RCAS sharpening (0.0 .. 1.0, applied only when SR is enabled)
   std::string captureDir;  // fg: empty = <repo>/models/captures, found from the driver DLL's place in dist/
   float staticRule = 0.01f;
-  // fg on/off (2026-12-04): aggressive = on under 90 % of the refresh rate | adaptive = on at 60 fps or slower
-  std::string fgPolicy = "aggressive";
+  // fg on/off (2026-12-04): aggressive / balanced = on under 90 % / 75 % of the refresh rate | adaptive = on at 60 fps or slower
+  std::string fgPolicy = "balanced";
   float fgAlpha = -1.0f;  // fg: time of the generated frame between n-1 (0) and n (1); < 0 = from VD's pacing (auto)
   // while the SteamVR dashboard is open present every frame once (no generated frame). The layer count could not tell
   // the dashboard (vrcompositor adds a 2nd layer at other times too), so the GUI asks SteamVR (IsDashboardVisible).
@@ -55,6 +55,12 @@ struct DriverConfig {
   // 2027-01-02: while every frame goes to VD twice, the overlays (SteamVR's layer 1) are drawn into our two pictures instead
   // of being handed over as a layer: VD does not look at that layer's pose, and overlays shook along with the head
   bool overlayMerge = true;
+  // 2027-01-02: the part of the picture the headset's stencil hides (black) gets the colours at its edge: it comes into view
+  // when the headset turns an old frame after the head (fast turns, low frame rates), and its black flickered there
+  bool edgeFill = true;
+  // 2027-01-03: fg + sr upscales each of the app's frames once, and FG moves the upscaled frames; false = the generated frame is
+  // upscaled as well (SR twice per app frame). Less GPU time, about 55 .. 85 MB more VRAM at 2688 x 2688
+  bool srOnce = true;
   bool queueDrain = true;   // drop one frame when the app's frames always wait in SteamVR's queue (af_queue_drain.h)
   float stallTestS = 0.0f;  // test: every so many seconds PostPresent takes 108 ms longer, what brings that state about
   bool verboseLog = false;
@@ -101,8 +107,8 @@ class IpcHub {
 
   void log(const char* fmt, ...);
   void logVerbose(const char* fmt, ...);
-  /** Test harnesses (no start()): also print log lines to stdout. */
-  void setEcho(bool v) { echo_ = v; }
+  /** Test harnesses (no start()): also print log lines to stdout; onLine sees each message first. */
+  void setEcho(bool v, void (*onLine)(const char*) = nullptr) { echo_ = v, onLine_ = onLine; }
 
   DriverConfig config();
   /** Test harnesses (no start()). */
@@ -140,6 +146,7 @@ class IpcHub {
   std::vector<std::string> pendingLines_;
 
   std::atomic<bool> echo_{false};
+  void (*onLine_)(const char*) = nullptr;  // tests: each message of log()
   std::atomic<bool> snapshotReq_{false};
   std::atomic<bool> started_{false};
   std::atomic<bool> running_{false};

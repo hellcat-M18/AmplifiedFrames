@@ -147,6 +147,8 @@ static void applyConfig(DriverConfig& c, const Json& j) {
   boolean("pose_trace", c.poseTrace);
   num("overlay_pose_test", c.overlayPoseTest);
   boolean("overlay_merge", c.overlayMerge);
+  boolean("edge_fill", c.edgeFill);
+  boolean("sr_once", c.srOnce);
   boolean("queue_drain", c.queueDrain);
   num("stall_test_s", c.stallTestS);
   boolean("fg_off_dashboard", c.fgOffDashboard);
@@ -190,6 +192,7 @@ void IpcHub::log(const char* fmt, ...) {
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
 
+  if (onLine_) onLine_(msg);
   std::string full = "[" + nowTimeStr() + "][" + procTag_ + "] " + msg;
   std::lock_guard<std::mutex> lk(logMu_);
   appendLogLineLocked(full);
@@ -222,8 +225,8 @@ void IpcHub::handleCommandLine(const std::string& line) {
     }
     if (!j.has("mode")) return;  // a state message only (dashboard), not a config update
     applyConfig(cfg_, j);
-    log("Config updated via IPC: enabled=%d mode=%s model=%s fgBackend=%s vkQueue=%s sr=%d/%s/in=%.2f/out=%.2f/rcas=%.2f net=%d rule=%.3f alpha=%.2f policy=%s offDash=%d verbose=%d",
-        cfg_.enabled ? 1 : 0, cfg_.mode.c_str(), cfg_.fgModel.c_str(), cfg_.fgBackend.c_str(), cfg_.vkQueue.c_str(), cfg_.srEnabled ? 1 : 0, cfg_.srModel.c_str(), cfg_.srInputScale, cfg_.srOutScale, cfg_.srRcas, cfg_.netSize, cfg_.staticRule, cfg_.fgAlpha, cfg_.fgPolicy.c_str(), cfg_.fgOffDashboard ? 1 : 0, cfg_.verboseLog ? 1 : 0);
+    log("Config updated via IPC: enabled=%d mode=%s model=%s fgBackend=%s vkQueue=%s sr=%d/%s/in=%.2f/out=%.2f/rcas=%.2f/once=%d net=%d rule=%.3f alpha=%.2f policy=%s offDash=%d verbose=%d",
+        cfg_.enabled ? 1 : 0, cfg_.mode.c_str(), cfg_.fgModel.c_str(), cfg_.fgBackend.c_str(), cfg_.vkQueue.c_str(), cfg_.srEnabled ? 1 : 0, cfg_.srModel.c_str(), cfg_.srInputScale, cfg_.srOutScale, cfg_.srRcas, cfg_.srOnce ? 1 : 0, cfg_.netSize, cfg_.staticRule, cfg_.fgAlpha, cfg_.fgPolicy.c_str(), cfg_.fgOffDashboard ? 1 : 0, cfg_.verboseLog ? 1 : 0);
   } catch (...) {
   }
 }

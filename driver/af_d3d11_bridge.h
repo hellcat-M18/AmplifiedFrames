@@ -170,6 +170,7 @@ class D3D11Bridge {
     bool on = false;
     float rot[2][9] = {};
     float proj[2][4] = {};
+    float prevUv[2][8] = {{1, 0, 0, 0, 1, 0, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0}};  // the same turn as a homography of uv (sr once)
   };
   void setWarp(const Warp& w) { warp_ = w; }
   /** 2026-12-16: the HMD's hidden area mesh of eye (triangles, 0..1 UV, v down): the warp takes nothing from it. */
@@ -177,6 +178,12 @@ class D3D11Bridge {
     ham_[eye & 1].assign(tris, tris + n);
     hamSeq_++;
   }
+  /** 2027-01-02: fills the hidden area of the frame ingested last with the colours at its edge (fillHidden in the .cpp). */
+  void setEdgeFill(bool on) {
+    if (on && !edgeFill_) hamSeq_++;  // the masks made without it have no fill
+    edgeFill_ = on;
+  }
+  void fillHidden();
   /** sr: per-eye recurrent homography (new output px -> previous output px, corner origin); reset restarts history. */
   struct SrMotion {
     bool reset = true;
@@ -185,6 +192,14 @@ class D3D11Bridge {
     float rcas = 0.0f;           // user-requested additive RCAS sharpening (0..1)
   };
   void setSrMotion(const SrMotion& m) { srMotion_ = m; }
+  /** 2027-01-03, sr_once: fg + sr upscales only the app's own frames, once each, and the generated frame is made by moving and
+   *  blending the upscaled ones (it was made at the input's size and upscaled too). Before ensureOutputSize: the slot has the
+   *  textures for one way or the other. Vulkan FG and SR only; with another engine it is off by itself. */
+  void setSrOnce(bool on) {
+    if (on && !srOnce_) onceRefused_ = false;
+    srOnce_ = on;
+  }
+  bool srOnceActive() const { return curSlot_ && curSlot_->once; }
   /** fg: time of the generated frame between the previous (0) and the current (1) frame. */
   void setAlpha(float a) { alpha_ = a; }
   uint64_t d3d12Blends() const { return d3d12Blends_; }
@@ -236,6 +251,16 @@ class D3D11Bridge {
     ComPtr<ID3D11Texture2D> hamTex[2];  // hidden area mask, quarter resolution (buildHamMask)
     ComPtr<ID3D11ShaderResourceView> hamSrv[2];
     uint64_t hamBuilt = 0;  // hamSeq_ it was built for
+    struct Fill {  // fillHidden, per eye
+      bool ok = false, reading = false;
+      int shown = -1;  // the check's answer as logged
+      double readMs = -1e9;
+      uint32_t tiles = 0;
+      std::vector<D3D11_BOX> boxes;
+      ComPtr<ID3D11Buffer> state, readback;
+      ComPtr<ID3D11ShaderResourceView> edgeSrv, stripSrv, ptSrv, tileSrv, stateSrv;
+      ComPtr<ID3D11UnorderedAccessView> stripUav[7], stateUav;
+    } fill[2];
     bool sr = false;  // SR runs on this slot's frames (ring -> out), also when out has the ring's size
     bool hasPrev = false;
     int parity = 0;
@@ -248,6 +273,10 @@ class D3D11Bridge {
     // fg + sr (2x slot): the generated frame at the ring's size, shared with the D3D12 stage (FG writes, SR reads)
     ComPtr<ID3D11Texture2D> midTex[2];
     HANDLE midNt[2] = {};
+    // sr_once: the upscaled real frames by ring parity (Vulkan writes them), instead of midTex. realOk: of the frame in the ring
+    bool once = false, realOk[kRings] = {};
+    ComPtr<ID3D11Texture2D> realTex[2][kRings];
+    HANDLE realNt[2][kRings] = {};
     ComPtr<ID3D11Texture2D> warpTex[2];
     ComPtr<ID3D11UnorderedAccessView> warpUav[2];
     bool hasOutSwap = false;
@@ -259,6 +288,9 @@ class D3D11Bridge {
     bool t12Failed = false;
     ~SizeSlot() {
       for (auto& r : ringNt)
+        for (HANDLE h : r)
+          if (h) CloseHandle(h);
+      for (auto& r : realNt)
         for (HANDLE h : r)
           if (h) CloseHandle(h);
       for (HANDLE h : blendNt)
@@ -294,6 +326,14 @@ class D3D11Bridge {
   void waitGpu();
   void runWarp(const Warp& w, ID3D11ShaderResourceView* const src[2], ID3D11ShaderResourceView* const cur[2]);
   void buildHamMask(SizeSlot* s);
+  bool createFillResources();
+  void buildFill(SizeSlot* s, int e, const std::vector<uint8_t>& m, uint32_t mw, uint32_t mh);
+  bool edgeFill_ = false;
+  int fillState_ = 0;  // 0 not made yet, 1 ready, 2 failed
+  uint32_t fillLogs_ = 0;
+  ComPtr<ID3D11ComputeShader> csFillStrip_, csFillCheck_, csFill_;
+  ComPtr<ID3D11Buffer> cbFill_;
+  ComPtr<ID3D11SamplerState> sampAround_;
   std::vector<vr::HmdVector2_t> ham_[2];
   uint64_t hamSeq_ = 0;
 
@@ -351,6 +391,7 @@ class D3D11Bridge {
   ComPtr<ID3D11Buffer> cbWarp_;
   ComPtr<ID3D11SamplerState> sampLinear_;
   Warp warp_;
+  bool srOnce_ = false, onceRefused_ = false;
   SrMotion srMotion_;
   float alpha_ = 0.5f;
   bool lastWasFg_ = false;

@@ -4,6 +4,7 @@
 #include <openvr_driver.h>
 
 #include "af_d3d11_bridge.h"
+#include "af_fg_policy.h"
 #include "af_ipc.h"
 #include "af_pose_trace.h"
 #include "af_queue_drain.h"
@@ -370,21 +371,15 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     lastRec_.postE = 0.0;
 
     // 2026-12-02: a doubled call makes the next dt long by our own doing (VD paces Present #2), so only the dt after a
-    // single Present shows the app's own rate. 2026-12-04: those go into singleDt_ for the on/off policy (fgPolicyStep).
+    // single Present shows the app's own rate (af_fg_policy.h).
     presentSeq_++;
     traceBegin(cfg, t0);
     overlayBegin(cfg, t0);
-    if (dtMs > 100.0) {
-      // 2026-12-05: an isolated stall (VD's 100 ms syncTexture timeout, about once per 45 s in VRChat) no longer turns
-      // FG off: each one became an off for >= kOffHold frames and an on again, two visible changes of VD's pacing on
-      // top of the hitch. A load shows as a very long dt or as stalls close together.
-      if (dtMs > kLoadDtMs || presentSeq_ - lastStallSeq_ <= kStallWin) fgStall_ = true;
-      lastStallSeq_ = presentSeq_;
-    } else if (dtMs > 0.0 && lastRec_.call > 0.0 && lastRec_.dbl == 0) {
-      singleDt_[singleIdx_++ % kSingleWin] = dtMs;
-      if (singleCount_ < kSingleWin) singleCount_++;
-      lastSingleDt_ = dtMs;
-    }
+    using Frame = af::RefreshRate::Frame;
+    if (policy_.present(presentSeq_, dtMs, lastRec_.call > 0.0,
+                        lastRec_.dbl ? Frame::Doubled : lastRec_.comp ? Frame::Compositor : Frame::App))
+      ipc.log("refresh rate: %d Hz from the frames", policy_.refresh().hz());
+    readRefreshRate(t0);
 
     // App frame updates: the swap-set handle stays the same in VRChat, so count changes of the layer-0 render pose
     if (!queuedLayers_.empty()) {
@@ -465,6 +460,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         st.height.store(eyeH, std::memory_order_relaxed);
       }
       compositorFrame = isCompositorPid(layer0Info.pid);
+      tlCur_.comp = compositorFrame;
       if (!compositorFrame && eyeW > 0 && eyeH > 0) {
         g_jitterEyeW.store(eyeW, std::memory_order_relaxed);
         g_jitterEyeH.store(eyeH, std::memory_order_relaxed);
@@ -494,6 +490,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
       st.srOutHeight.store(outH, std::memory_order_relaxed);
       if (eyeW > 0 && eyeH > 0 && validSrSize) {
         std::lock_guard<std::mutex> lk(realMu_);
+        bridge_.setSrOnce(cfg.srOnce && fgMode);
         if (bridge_.ensureOutputSize(real_, eyeW, eyeH, layer0Info.fmt, layer0Info.samples, 0, outW, outH,
                                      srMode && validSrSize ? 1 : 0, layer0Info.pid)) {
           activeSlot = bridge_.currentSlotId();
@@ -519,8 +516,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               netPend_.valid = false;
               if (netPend_.relMs > 0.0) {
                 const double rel = nt[0] - netPend_.relMs;
-                rdyHist_[rdyIdx_++ % kRdyWin] = rel;
-                if (rdyCount_ < kRdyWin) rdyCount_++;
+                policy_.ready(rel);
                 diagRdyCount_++;
                 diagRdySum_ += rel;
                 diagRdyMin_ = std::min(diagRdyMin_, rel);
@@ -575,6 +571,13 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
           // a frame to drop goes this far too: SteamVR waits up to 100 ms for the driver to take the sync texture
           // (WaitForAcquire in vrcompositor.txt), which made two of the first three drops a visible hitch (2026-12-31)
           const bool ingested = bridge_.ingestEyePair(queuedLayers_[0].eye[0].hTexture, queuedLayers_[0].eye[1].hTexture, layer0Info.flags, syncTexture);
+          if (ingested && !compositorFrame && (fgMode || srMode)) {
+            bool upright = true;  // the mesh is for a picture that is not flipped
+            for (const auto& eye : queuedLayers_[0].eye) upright = upright && eye.bounds.uMin < eye.bounds.uMax && eye.bounds.vMin < eye.bounds.vMax;
+            if (cfg.edgeFill && upright) fetchHiddenArea(t0);
+            bridge_.setEdgeFill(cfg.edgeFill);
+            if (upright) bridge_.fillHidden();
+          }
           if (ingested) trace_.picture(bridge_.device(), bridge_.context(), bridge_.currentRingView());
           if (ingested && drop) {
             bridge_.dropPrevFrame();  // lastBridgeSeq_ stays behind: the next frame starts without a previous one
@@ -592,20 +595,22 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               bridge_.setOutputTap(nullptr);
             auto poseIt = prevPosesBySlot_.find(activeSlot);
             const bool havePrevPose = (poseIt != prevPosesBySlot_.end() && poseIt->second.valid);
-            const bool aggressive = cfg.fgPolicy != "adaptive";
+            using Mode = af::FgPolicy::Mode;
+            const Mode fgPolicy = cfg.fgPolicy == "aggressive" ? Mode::Aggressive
+                                  : cfg.fgPolicy == "adaptive" ? Mode::Adaptive : Mode::Balanced;
             // 2026-12-07: the compositor's own frames (layer 0 from vrcompositor) are not doubled (a generated one
             // made Present / PostPresent wait VD's 100 ms) and do not move the on/off policy, so FG comes back in the
             // state it had when the app's frames return.
-            if (!compositorFrame) fgPolicyStep(doubleMode, aggressive, fgMode);
-            else diagCompFrames_++;
-            bool wantDouble = doubleMode && !compositorFrame && bridge_.hasPrevFrame() && havePrevPose && fgOn_;
+            if (compositorFrame) diagCompFrames_++;
+            else if (policy_.step(doubleMode, fgPolicy, fgMode)) diagSwitches_++;
+            bool wantDouble = doubleMode && !compositorFrame && bridge_.hasPrevFrame() && havePrevPose && policy_.on();
             // probe frame (one Present, the next dt shows the app's own rate): adaptive, or without rdy (not fg)
-            const bool probes = !aggressive || !fgMode;
+            const bool probes = fgPolicy == Mode::Adaptive || !fgMode;
             if (wantDouble && probes && ++doubledRun_ >= kDoubleProbeEvery) {
               doubledRun_ = 0;
               wantDouble = false;
             }
-            if (!fgOn_) doubledRun_ = 0;
+            if (!policy_.on()) doubledRun_ = 0;
             // experiment (2026-12-06, fg_off_dashboard): no generated frame while the SteamVR dashboard is open
             if (wantDouble && cfg.fgOffDashboard && cfg.dashboardVisible) {
               wantDouble = false;
@@ -629,6 +634,11 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
               warp.on = true;
               std::memcpy(warp.proj, proj, sizeof proj);
               std::memcpy(warp.rot, deltaRot, sizeof deltaRot);
+              for (int e = 0; e < 2; e++) {
+                float m[9];
+                computeSrHomography(deltaRot[e], proj[e], 1, 1, m);  // a 1 x 1 picture: px = uv
+                std::memcpy(warp.prevUv[e], m, sizeof warp.prevUv[e]);
+              }
             }
             bridge_.setWarp(warp);
 
@@ -779,7 +789,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
 
     if (auto* r = trace_.cur())
       r->flags |= (tlCur_.dbl ? af::PoseTrace::kDoubled : 0u) | (compositorFrame ? af::PoseTrace::kCompositor : 0u) |
-                  (fgOn_ ? af::PoseTrace::kFgOn : 0u) | (handled ? af::PoseTrace::kHandled : 0u) |
+                  (policy_.on() ? af::PoseTrace::kFgOn : 0u) | (handled ? af::PoseTrace::kHandled : 0u) |
                   (dropped ? af::PoseTrace::kDropped : 0u),
           r->slot = (uint32_t)lastBridgeSlot_;
 
@@ -792,10 +802,10 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         double avgPost = diagPostCount_ ? diagSumPostMs_ / (double)diagPostCount_ : 0.0;
         double avgGap = diagGapCount_ ? diagSumGapMs_ / (double)diagGapCount_ : 0.0;
         ipc.log("DIAG mode=%s%s in=%llu new=%llu appNew=%llu layers=%zu multi=%llu pid1=%u o1=%llu o2=%llu fgOn=%d sw=%d kmFail=%llu d12=%llu d12fb=%llu alpha=%.2f dash=%d s1=%llu syncTo=%llu prevDrop=%llu comp=%llu ovm=%llu | dt=%.2f(max %.2f) gap=%.2f(max %.2f) rdy=%.1f(min %.1f max %.1f) rdyCall=%.1f pred=%.1f(%.1f..%.1f) | pre=%.2f(max %.2f) p1=%.2f(max %.2f) midPost=%.2f(max %.2f) p2=%.2f(max %.2f) post=%.2f(max %.2f) | ft=%llu pres=%llu mis=%llu drop=%llu flags=0x%x thr=%u/%u",
-                cfg.mode.c_str(), srOn ? "+sr" : "",  // as set: SteamVR's own frames (comp=) go without
+                cfg.mode.c_str(), srOn ? (bridge_.srOnceActive() ? "+sr1" : "+sr") : "",  // as set: SteamVR's own frames (comp=) go without
                 (unsigned long long)diagInCount_, (unsigned long long)diagNewCount_,
                 (unsigned long long)diagAppNewCount_, diagMaxLayers_, (unsigned long long)diagMultiLayerCount_, diagLayer1Pid_,
-                (unsigned long long)diagOut1Count_, (unsigned long long)diagOut2Count_, fgOn_ ? 1 : 0, diagSwitches_,
+                (unsigned long long)diagOut1Count_, (unsigned long long)diagOut2Count_, policy_.on() ? 1 : 0, diagSwitches_,
                 (unsigned long long)bridge_.syncKmFailures(), (unsigned long long)bridge_.d3d12Blends(),
                 (unsigned long long)bridge_.d3d12Fallbacks(),
                 diagMidPostCount_ ? diagAlphaSum_ / (double)diagMidPostCount_ : 0.0,
@@ -923,7 +933,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
         lastPostPredict_ = pThrottling->nAdditionalFramesToPredict;
         af::IpcHub::instance().log("PostPresent: throttle=%u additionalPredict=%u (fgOn=%d o2=%llu)",
                                    pThrottling->nFramesToThrottle, pThrottling->nAdditionalFramesToPredict,
-                                   fgOn_ ? 1 : 0, (unsigned long long)diagOut2Count_);
+                                   policy_.on() ? 1 : 0, (unsigned long long)diagOut2Count_);
       }
     }
     double t0 = qpcMsNow();
@@ -982,7 +992,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
             "GetFrameTiming: size=%u inFlags=0x%x outFlags=0x%x pres=%u mis=%u drop=%u (fgOn=%d)",
             pFrameTiming->m_nSize, inFlags, pFrameTiming->m_nReprojectionFlags,
             pFrameTiming->m_nNumFramePresents, pFrameTiming->m_nNumMisPresented, pFrameTiming->m_nNumDroppedFrames,
-            fgOn_ ? 1 : 0);
+            policy_.on() ? 1 : 0);
       }
     }
   }
@@ -1220,7 +1230,7 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
     r->layers = (uint32_t)queuedLayers_.size();
     r->pred = queuedLayers_[0].eye[0].flHmdPosePredictionTimeInSecondsFromNow;
     const uint32_t extra = (diagFtLastFlags_ & VRCompositor_PredictionMask) >> 4;  // frames VD asked for on top
-    if (r->pred - (float)(extra * vsyncMs_ / 1000.0) < af::PoseTrace::kLatePred) r->flags |= af::PoseTrace::kLate;
+    if (r->pred - (float)(extra * policy_.refresh().ms() / 1000.0) < af::PoseTrace::kLatePred) r->flags |= af::PoseTrace::kLate;
     std::memcpy(r->pose, queuedLayers_[0].eye[0].mHmdPose.m, sizeof r->pose);
     if (cfg.dashboardVisible) r->flags |= af::PoseTrace::kDashboard;
     if (auto* host = VRServerDriverHost()) {
@@ -1233,24 +1243,24 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
   struct TlRec {
     double call = 0, p1e = 0, p2e = 0, postE = 0;
     int dbl = 0;
+    bool comp = false;  // SteamVR's own frame
   };
   TlRec lastRec_;  // the previous frame, for the alpha estimate and PostPresent->Present gap
-  double vsyncMs_ = 1000.0 / 90.0, alphaEma_ = 0.5, diagAlphaSum_ = 0.0;
+  double alphaEma_ = 0.5, diagAlphaSum_ = 0.0;
   /** VD takes one frame per vsync: Present #1 is taken at once, Present #2 when the extra frame was shown. With the
    *  hand-over times rounded to vsyncs, the extra frame is shown s of the dt vsyncs of the app frame, so it should
-   *  show the time n - s/dt (alpha = 1 - s/dt). The vsync length comes from frames that were not doubled. */
+   *  show the time n - s/dt (alpha = 1 - s/dt). */
   void updateAlphaEstimate(double now) {
     const TlRec& r = lastRec_;
     if (r.call <= 0.0) return;
     const double dt = now - r.call;
     if (dt > 100.0) return;  // a stall says nothing about how VD shares out the vsyncs
     if (r.dbl == 1 && r.p2e > 0.0 && r.p1e > 0.0) {
-      const double dtv = std::max(2.0, std::round(dt / vsyncMs_));
-      const double sv = std::clamp(std::round((r.p2e - r.p1e) / vsyncMs_), 1.0, dtv - 1.0);
+      const double vsyncMs = policy_.refresh().ms();
+      const double dtv = std::max(2.0, std::round(dt / vsyncMs));
+      const double sv = std::clamp(std::round((r.p2e - r.p1e) / vsyncMs), 1.0, dtv - 1.0);
       const double a = std::clamp(1.0 - sv / dtv, 0.2, 0.8);
       alphaEma_ += 0.2 * (a - alphaEma_);
-    } else if (!r.dbl) {
-      if (dt > 6.0 && dt < 15.0) vsyncMs_ += 0.02 * (dt - vsyncMs_);
     }
   }
   TlRec tlCur_;
@@ -1265,6 +1275,24 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
   // 2026-12-16: the HMD's hidden area mesh, handed to the bridge for the FG warp (asked again every 5 s until there)
   bool hamOk_ = false, hamLogged_ = false;
   double hamTryMs_ = -1e9;
+  /** What SteamVR reports, every 5 s (VD sets it at the start). */
+  void readRefreshRate(double now) {
+    if (now - hzReadMs_ < 5000.0) return;
+    hzReadMs_ = now;
+    auto* props = vr::VRProperties();
+    if (!props) return;
+    ETrackedPropertyError err = TrackedProp_Success;
+    const float hz = props->GetFloatProperty(props->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd),
+                                             Prop_DisplayFrequency_Float, &err);
+    const bool changed = err == TrackedProp_Success && policy_.setReported(hz);
+    if (changed || !hzLogged_)
+      af::IpcHub::instance().log("refresh rate: SteamVR reports %.1f Hz (err %d), FG on under %.1f fps (aggressive) / %.1f (balanced)",
+                                 hz, (int)err, 1000.0 / policy_.onMs(af::FgPolicy::Mode::Aggressive),
+                                 1000.0 / policy_.onMs(af::FgPolicy::Mode::Balanced));
+    hzLogged_ = true;
+  }
+  double hzReadMs_ = -1e9;
+  bool hzLogged_ = false;
   void fetchHiddenArea(double now) {
     if (hamOk_ || now - hamTryMs_ < 5000.0) return;
     hamTryMs_ = now;
@@ -1427,74 +1455,9 @@ class ProxyDirectModeComponent : public IVRDriverDirectModeComponent {
   std::unordered_map<SharedTextureHandle_t, SwapSetInfo> swapByHandle_;
 
   af::D3D11Bridge bridge_;
-  // ---- FG on/off policy (2026-12-04) ----
-  // Doubling under VD holds the app to 2 vsyncs per frame (45 fps at 90 Hz), so while on the app's own rate is not
-  // seen in dt. aggressive (default): on when the app's own rate (mean of the last kSingleWin single-Present dt) is
-  // under 90 % of the refresh; off when the app is done well within a vsync after we release it (median rdy), then the
-  // single-Present dt decides again (an off that bounces back on at once doubles the minimum on-time). adaptive: on at
-  // 60 fps or slower (16.5 ms), off when a probe frame (every kDoubleProbeEvery) shows < 15 ms. Both: at least
-  // fgHoldNeed_ frames on (kOffHold off) between switches, a load (see presentSeq_ / kLoadDtMs) turns off.
-  static constexpr int kSingleWin = 8, kRdyWin = 9, kMinHold = 90, kMaxHold = 1440, kOffHold = 30;
-  double singleDt_[kSingleWin] = {}, rdyHist_[kRdyWin] = {}, lastSingleDt_ = 0.0;
-  int singleIdx_ = 0, singleCount_ = 0, rdyIdx_ = 0, rdyCount_ = 0;
-  bool fgOn_ = false, fgStall_ = false, fgOffByRdy_ = false;
-  // stall -> off: dt over kLoadDtMs, or a second dt over 100 ms within kStallWin Presents of the previous one
-  static constexpr double kLoadDtMs = 300.0;
-  static constexpr int64_t kStallWin = 30;
-  int64_t presentSeq_ = 0, lastStallSeq_ = -1000000;
-  int fgHold_ = 0, fgHoldNeed_ = kMinHold, diagSwitches_ = 0;
-
-  void fgSwitch(bool on, bool byRdy) {
-    fgOn_ = on;
-    fgOffByRdy_ = !on && byRdy;
-    fgHold_ = 0;
-    singleCount_ = rdyCount_ = 0;
-    lastSingleDt_ = 0.0;
-    diagSwitches_++;
-  }
-  void fgPolicyStep(bool doubleMode, bool aggressive, bool fgMode) {
-    if (!doubleMode) {
-      fgOn_ = fgStall_ = false;
-      return;
-    }
-    if (fgHold_ < 1000000) fgHold_++;
-    const double V = vsyncMs_;
-    if (fgStall_) {
-      fgStall_ = false;
-      if (fgOn_) fgSwitch(false, false);
-      singleCount_ = 0;
-      return;
-    }
-    if (!fgOn_) {
-      // an off from rdy may come straight back (the app did not fit after all): no minimum wait, but count it
-      const bool bounce = fgOffByRdy_ && fgHold_ < kSingleWin + 20;
-      if (!fgOffByRdy_ && fgHold_ < kOffHold) return;
-      if (singleCount_ < kSingleWin) return;
-      double sum = 0.0;
-      for (int i = 0; i < kSingleWin; i++) sum += singleDt_[i];
-      const double onMs = aggressive ? V / 0.9 : 16.5;
-      if (sum / kSingleWin >= onMs) {
-        fgHoldNeed_ = bounce ? std::min(kMaxHold, fgHoldNeed_ * 2) : kMinHold;
-        fgSwitch(true, false);
-      } else if (fgOffByRdy_ && fgHold_ >= kSingleWin + 20) {
-        fgOffByRdy_ = false;  // the off held: normal minimum wait from here
-        fgHoldNeed_ = kMinHold;
-      }
-      return;
-    }
-    if (fgHold_ < fgHoldNeed_) return;
-    if (aggressive && fgMode) {
-      if (rdyCount_ < kRdyWin) return;
-      double v[kRdyWin];
-      std::copy(rdyHist_, rdyHist_ + kRdyWin, v);
-      std::nth_element(v, v + kRdyWin / 2, v + kRdyWin);
-      if (v[kRdyWin / 2] < 0.75 * V) fgSwitch(false, true);
-    } else if (lastSingleDt_ > 0.0) {
-      const double offMs = aggressive ? 1.05 * V : 15.0;
-      if (lastSingleDt_ < offMs) fgSwitch(false, false);
-      lastSingleDt_ = 0.0;
-    }
-  }
+  af::FgPolicy policy_;  // FG on/off and the headset's refresh rate
+  int64_t presentSeq_ = 0;
+  int diagSwitches_ = 0;
   struct PosePair {
     HmdMatrix34_t eye[2];
     bool wasCompositor = false;

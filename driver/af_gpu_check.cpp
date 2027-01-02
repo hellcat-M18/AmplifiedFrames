@@ -13,8 +13,45 @@
 //           picture, and not slower
 //   soak    the matrix path as in use (90 fps, pauses) for 20 s: the same input must give the same result throughout
 // "failed" is written before the matrix trials start: whatever ends them, the path stays unused.
-// AF_GPU_CHECK_FAULT=crash|hang|wrong|slow|compat|die|late|latesmall|unsupported makes a trial fail on purpose (tests; die = the parent
+// AF_GPU_CHECK_FAULT=crash|hang|wrong|slow|compat|compathang|pipeline|die|late|latesmall|unsupported makes a trial fail on purpose (tests; die = the parent
 // ends during the matrix trial, late / latesmall = NaN / small errors some seconds into the soak).
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+// The step a trial is at, for a crash or a hang (childStep below). The engine's calls into the graphics driver that are most
+// likely to fail are caught here, so that the engine itself needs nothing for it; a pipeline is named by its entry point.
+void childStep(const char* what, const char* name = "");
+inline VkResult tracedCreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* o) {
+  childStep("vkCreateInstance");
+  return vkCreateInstance(ci, a, o);
+}
+inline VkResult tracedCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* o) {
+  childStep("vkCreateDevice");
+  return vkCreateDevice(p, ci, a, o);
+}
+inline VkResult tracedCreatePipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* ci,
+                                      const VkAllocationCallbacks* a, VkPipeline* o) {
+  childStep("pipeline", ci->stage.pName);
+  const char* f = getenv("AF_GPU_CHECK_FAULT");
+  VkComputePipelineCreateInfo bad = *ci;
+  if (f && !strcmp(f, "pipeline")) {  // a crash inside the graphics driver's DLL
+    bad.stage.module = (VkShaderModule)0x10;
+    ci = &bad;
+  }
+  const VkResult r = vkCreateComputePipelines(d, c, n, ci, a, o);
+  childStep("after pipeline", ci->stage.pName);
+  return r;
+}
+#define vkCreateInstance tracedCreateInstance
+#define vkCreateDevice tracedCreateDevice
+#define vkCreateComputePipelines tracedCreatePipelines
 #include "kern_vk_engine.h"
 
 #include "af_gpu_check.h"
@@ -24,6 +61,8 @@
 #include <memory>
 #include <random>
 #include <thread>
+
+#include <intrin.h>
 
 using namespace af::gpucheck;
 
@@ -289,6 +328,57 @@ std::string soak(Ctx& c, const std::string& model, const std::string& spv, std::
   return res;
 }
 
+// ---- where a trial was when it crashed or hung ---------------------------------------------------------------------------
+
+HANDLE gStepFile = INVALID_HANDLE_VALUE;  // <result>.step, only in a child; written through at once, since nothing runs after a crash
+
+void stepWrite(const char* s) {
+  if (gStepFile == INVALID_HANDLE_VALUE) return;
+  DWORD n = 0;
+  WriteFile(gStepFile, s, (DWORD)strlen(s), &n, nullptr);
+}
+
+/** "<dll>+<offset>"; only the file name, no folders (they can hold the user's name). */
+void moduleAt(const void* p, char* out, size_t size) {
+  HMODULE m = nullptr;
+  char path[MAX_PATH] = {};
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)p, &m) ||
+      !GetModuleFileNameA(m, path, MAX_PATH - 1)) {
+    snprintf(out, size, "?");
+    return;
+  }
+  const char* base = strrchr(path, '\\');
+  snprintf(out, size, "%s+0x%llx", base ? base + 1 : path, (unsigned long long)((const char*)p - (const char*)m));
+}
+
+/** The crash's place and its callers, innermost first. No allocation: the heap may be what broke. */
+LONG WINAPI onCrash(EXCEPTION_POINTERS* x) {
+  char b[400], m[300];
+  moduleAt(x->ExceptionRecord->ExceptionAddress, m, sizeof m);
+  snprintf(b, sizeof b, "\nin %s", m);
+  stepWrite(b);
+  CONTEXT c = *x->ContextRecord;
+  for (int i = 0; i < 12; i++) {
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+    if (f) {
+      void* data = nullptr;
+      DWORD64 frame = 0;
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &data, &frame, nullptr);
+    } else {  // a leaf function
+      __try {
+        c.Rip = *(DWORD64*)c.Rsp;
+      } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+      c.Rsp += 8;
+    }
+    if (!c.Rip) break;
+    moduleAt((const void*)c.Rip, m, sizeof m);
+    snprintf(b, sizeof b, " < %s", m);
+    stepWrite(b);
+  }
+  return EXCEPTION_EXECUTE_HANDLER;  // ends the process with the exception's code, as without this
+}
+
 /** Writes "ok|wrong|error \n text \n matrix ms \n compat ms" to a.result; the child's exit code tells a crash. */
 int child(const Args& a) {
   auto finish = [&](const char* what, const std::string& text, double m = 0, double p = 0) {
@@ -297,9 +387,15 @@ int child(const Args& a) {
     f.close();
     return 0;
   };
+  gStepFile = CreateFileW(af::pathOf(a.result + ".step").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+  ULONG guard = 64 * 1024;  // room for onCrash after a stack overflow
+  SetThreadStackGuarantee(&guard);
+  SetUnhandledExceptionFilter(onCrash);
+  childStep("start");
   const bool matrix = a.child == "matrix" || a.child == "soak";
   if (matrix && fault() == "crash") { volatile int* z = nullptr; *z = 1; }
   if (matrix && (fault() == "hang" || fault() == "die")) Sleep(INFINITE);
+  if (!matrix && fault() == "compathang") Sleep(INFINITE);
   if (!matrix && fault() == "compat") { volatile int* z = nullptr; *z = 1; }
   try {
     uint8_t luid[8] = {};
@@ -307,9 +403,11 @@ int child(const Args& a) {
     for (int i = 0; i < 8; i++) luid[i] = (uint8_t)std::stoul(a.luid.substr(i * 2, 2), nullptr, 16);
     Ctx c;
     c.init(luid, 0, matrix);
+    childStep("device ready");
     if (matrix && !c.useCoopMat) return finish("error", "the device does not offer the matrix size");
     if (a.child == "soak") {
       std::string stats;
+      childStep("soak");
       const std::string r = soak(c, a.models[0], a.spv, stats);
       c.destroy();
       return r.empty() ? finish("ok", stats) : finish("wrong", r);
@@ -338,6 +436,7 @@ int child(const Args& a) {
       eh.init(&half, W, H, OW, OH);
       if (matrix) em.init(&cm, W, H, OW, OH);
       for (int f = 0; f < 5; f++) {
+        childStep("frame", std::to_string(f).c_str());
         const auto in = picture(W, H, kPanX * f, kPanY * f);
         const auto oh = runFrame(c, eh, in, f);
         if (!matrix) {
@@ -354,12 +453,14 @@ int child(const Args& a) {
       }
       eh.destroy();
       if (matrix) em.destroy();
+      childStep("timing");
       const auto t = matrix ? timePaths(c, {&half, &cm}) : timePaths(c, {&half});
       if (pMs == 0) { pMs = t[0]; mMs = matrix ? t[1] : 0; }  // the first model's (the one in use)
       half.destroy();
       if (matrix) cm.destroy();
     }
     if (matrix && fault() == "slow") mMs = pMs * 2;
+    childStep("end");
     c.destroy();
     return finish("ok", "", mMs, pMs);
   } catch (std::exception& e) {
@@ -367,9 +468,19 @@ int child(const Args& a) {
   }
 }
 
+}  // namespace
+
+void childStep(const char* what, const char* name) {
+  char b[160];
+  snprintf(b, sizeof b, "\n%s%s%s", what, *name ? " " : "", name);
+  stepWrite(b);
+}
+
+namespace {
+
 // ---- the parent -----------------------------------------------------------------------------------------------------
 
-struct Trial { bool ok = false, wrong = false; std::string why; double matrixMs = 0, compatMs = 0; };
+struct Trial { bool ok = false, wrong = false; std::string why, detail; double matrixMs = 0, compatMs = 0; };
 
 /** progress: called with the seconds so far, about ten times a second. */
 Trial runChild(const Args& a, const char* what, const std::string& luid, const std::function<void(double)>& progress = {}) {
@@ -378,7 +489,9 @@ Trial runChild(const Args& a, const char* what, const std::string& luid, const s
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   GetTempPathW(MAX_PATH, tmpDir);
   const std::string res = af::utf8Of(tmpDir) + "af_gpu_check_" + std::to_string(GetCurrentProcessId()) + "_" + what + ".txt";
+  const std::string step = res + ".step";
   DeleteFileW(af::pathOf(res).c_str());
+  DeleteFileW(af::pathOf(step).c_str());
   std::string cmd = "\"" + af::utf8Of(exe) + "\" --child " + what + " --luid " + luid + " --result \"" + res + "\" --spv \"" + a.spv + "\"";
   for (auto& m : a.models) cmd += " --model \"" + m + "\"";
   // the child ends with this process, whatever ends it
@@ -398,7 +511,7 @@ Trial runChild(const Args& a, const char* what, const std::string& luid, const s
   ResumeThread(pi.hThread);
   if (std::string(what) == "matrix" && fault() == "die") { Sleep(500); TerminateProcess(GetCurrentProcess(), 9); }
   DWORD code = 0;
-  const DWORD limit = fault() == "hang" ? 3000 : kTimeoutMs;
+  const DWORD limit = fault() == "hang" || fault() == "compathang" ? 3000 : kTimeoutMs;
   const ULONGLONG t0 = GetTickCount64();
   DWORD w = WAIT_TIMEOUT;
   while (w == WAIT_TIMEOUT && GetTickCount64() - t0 < limit) {
@@ -425,9 +538,17 @@ Trial runChild(const Args& a, const char* what, const std::string& luid, const s
       t.matrixMs = atof(m.c_str()); t.compatMs = atof(p.c_str());
     }
   }
+  if (w != WAIT_OBJECT_0 || code != 0) {  // a hang or a crash: the last step, and for a crash the DLLs
+    std::ifstream f(af::pathOf(step));
+    std::string line, at, in;
+    while (std::getline(f, line)) (line.rfind("in ", 0) == 0 ? in : at) = line;
+    t.detail = std::string(what) + ", step: " + (at.empty() ? "none" : at) + (in.empty() ? "" : ", " + in);
+  }
   CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
   DeleteFileW(af::pathOf(res).c_str());
+  DeleteFileW(af::pathOf(step).c_str());
   printf("trial %s: %s %s (matrix %.3f ms, compat %.3f ms)\n", what, t.ok ? "ok" : "FAILED", t.why.c_str(), t.matrixMs, t.compatMs);
+  if (!t.detail.empty()) printf("trial %s\n", t.detail.c_str());
   return t;
 }
 
@@ -452,7 +573,8 @@ void writeResults(const std::filesystem::path& path, const std::vector<Entry>& v
     for (size_t k = 0; k < e.models.size(); k++) s += std::string(k ? ", " : "") + "\"" + e.models[k] + "\"";
     s += "],\n   \"sr\": \"" + e.sr + "\", \"reason\": \"" + esc(e.reason) + "\", \"matrix\": \"" + e.matrix +
          "\", \"matrix_reason\": \"" + esc(e.matrixReason) + "\",\n   " + ms + ", \"fg\": " + (e.fg ? "true" : "false") +
-         ", \"fg_reason\": \"" + esc(e.fgReason) + "\"}";
+         ", \"fg_reason\": \"" + esc(e.fgReason) +
+         "\",\n   \"detail\": \"" + esc(e.detail) + "\"}";
   }
   s += "\n]}\n";
   std::error_code ec;
@@ -527,6 +649,10 @@ int check(const Args& a) {
     const Entry* o = find(old, e.key, shaders);
     if (o && !std::all_of(models.begin(), models.end(), [&](const std::string& m) {
           return std::find(o->models.begin(), o->models.end(), m) != o->models.end(); })) o = nullptr;
+    // a crash or a time-out may have been a one-off (issue 10): tried again at the next start; only missing features stay
+    if (o && o->sr == "none" && o->reason.rfind("missing: ", 0) != 0) o = nullptr;
+    // "unsupported" stored because the compat trial had failed: not a property of the GPU
+    if (o && o->sr != "none" && o->matrix == "unsupported" && Ctx::coopMatUsable(inst, pd)) o = nullptr;
     if (o && !a.force) {
       e = *o;
       printf("%s: up to date (sr %s, matrix %s)\n", e.name.c_str(), e.sr.c_str(), e.matrix.empty() ? "not verified" : e.matrix.c_str());
@@ -551,6 +677,7 @@ int check(const Args& a) {
         e.reason = "missing: " + miss;
       } else if (const Trial c = runChild(a, "compat", luid); !c.ok) {
         e.reason = c.why;
+        e.detail = c.detail;
       } else {
         e.sr = "compat";
         e.compatMs = c.compatMs;
@@ -579,6 +706,7 @@ int check(const Args& a) {
           return [=](double t) { printf("PROGRESS %.3f\n", (done + from + (to - from) * std::min(t / expected, 1.0)) / total); };
         };
         const Trial m = runChild(a, "matrix", luid, part(0.0, 0.12, 3.0));
+        e.detail = m.detail;
         if (m.ok) { e.matrixMs = m.matrixMs; e.compatMs = m.compatMs; }
         if (!m.ok) {
           e.matrix = m.wrong ? "wrong" : "failed";
@@ -590,6 +718,7 @@ int check(const Args& a) {
           const Trial s = runChild(a, "soak", luid, part(0.12, 1.0, kSoakS + 1.5));
           e.matrix = s.ok ? "ok" : s.wrong ? "wrong" : "failed";
           e.matrixReason = s.ok ? "" : s.why;
+          e.detail = s.detail;
         }
       }
       done++;

@@ -22,13 +22,22 @@
 //   time uses up the lead. Every stretch of wrong pairs must end after a few frames. --off: without the drain, to see that
 //   the model does stay in that state. The rules of QueueDrain are checked first, on their own.
 //
+//   af_pose_trace_test <dir> --policy [times.txt]
+//   (2027-01-02): when FG goes on and off and the refresh rate it goes by (af_fg_policy.h), on made-up sessions: hitches,
+//   the headset dropping from 90 to 72 Hz on a low battery, slow apps. No GPU. With a file (seq, Present ms, flags, rdy ms
+//   per line, from a recording): the rate found in it, and which of its switches to on the rule would still make.
+//
 //   af_pose_trace_test <dir> --timing: what SteamVR hears of VD's frame timing (the prediction must pass)
 //   --opens N --extra 3: the same recordings with VD asking for 3 extra predicted frames
-//   af_pose_trace_test <dir> --edge [--sec 8] [--fg] [--nosr] [--ham 0|1|2] [--size 1024] [--turn 1.0]
+//   af_pose_trace_test <dir> --edge [--sec 8] [--fg] [--nosr] [--ham 0|1|2] [--size 1024] [--turn 1.0] [--walk 0] [--ms 22.2] [--busy] [--nofill] [--draws]
 //   (2026-12-31, a user report: the edge of the view flickers, mixed with black, when the head is shaken): the app leaves
 //   the hidden area black (an oval, off the middle, about a tenth of the picture). Every picture handed to VD is compared
 //   with the scene at the pose it is handed over with, in the visible part. --ham: the mesh the headset offers (0 none,
-//   1 as the app draws it, 2 upside down), --turn: how fast the head moves
+//   1 as the app draws it, 2 upside down), --turn: how fast the head moves, --walk: m/s forwards and back, in a room
+//   of 2 m radius, --ms: the time between the app's frames. The scene is never below 100: "black mixed in" is below 90 (160 with --busy).
+//   --nofill: without the hidden area filled, --draws: an app that draws there too (nothing may be filled then)
+//   af_pose_trace_test <dir> --fillbench [--size 2688]: the GPU time of filling it
+//   --busy: a scene of sharp blocks, 180 .. 220. Without it FG's static rule takes most of the picture and hides what the NN does
 //
 //   af_pose_trace_test <dir> --home [--sec 16] [--fg] [--size 1024]
 //   (2027-01-01, a user report: the dashboard stops working): SteamVR's own pictures (the dashboard, its home) come in turns
@@ -124,6 +133,7 @@ struct FakeVd : IVRDriverDirectModeComponent {
   bool check = false;
   Shot shot[8];
   int shotIdx = 0;
+  int onlyEye = 0;
   bool bothEyes = false;  // --merge: every other pair of pictures is the right eye's
   SharedTextureHandle_t layer = 0, layerEye[2] = {};
   VRTextureBounds_t layerBounds[2] = {};
@@ -155,7 +165,7 @@ struct FakeVd : IVRDriverDirectModeComponent {
       if (!t && FAILED(dev->OpenSharedResource((HANDLE)(uintptr_t)h, IID_PPV_ARGS(&t)))) return nullptr;
       return t.Get();
     };
-    const int eye = bothEyes ? shotIdx >> 1 & 1 : 0;
+    const int eye = bothEyes ? shotIdx >> 1 & 1 : onlyEye;
     const SharedTextureHandle_t layer = layerEye[eye];
     auto it = tex.find(layer);
     ID3D11Texture2D* src = it != tex.end() ? it->second.Get() : layer ? open(eyes, layer) : nullptr;
@@ -204,14 +214,16 @@ struct FakeVd : IVRDriverDirectModeComponent {
     t->m_nReprojectionFlags = VRCompositor_ReprojectionAsync | VRCompositor_ReprojectionMotion | 0x100u | extra << 4;
   }
 };
+bool g_right = false;
 struct FakeDisplay : IVRDisplayComponent {
   void GetWindowBounds(int32_t*, int32_t*, uint32_t*, uint32_t*) override {}
   bool IsDisplayOnDesktop() override { return false; }
   bool IsDisplayRealDisplay() override { return false; }
   void GetRecommendedRenderTargetSize(uint32_t* w, uint32_t* h) override { *w = *h = kSize; }
   void GetEyeOutputViewport(EVREye, uint32_t*, uint32_t*, uint32_t*, uint32_t*) override {}
-  void GetProjectionRaw(EVREye, float* l, float* r, float* t, float* b) override {
-    *l = -kLeft, *r = kRight, *t = -kDown, *b = kUp;  // OpenVR's names are backwards: bottom is the upper edge
+  void GetProjectionRaw(EVREye eye, float* l, float* r, float* t, float* b) override {
+    const bool other = g_right && eye == Eye_Left;  // --right: the eye not looked at sees more to the other side
+    *l = other ? -0.7f * kRight : -kLeft, *r = other ? 1.3f * kLeft : kRight, *t = -kDown, *b = kUp;  // OpenVR's names are backwards: bottom is the upper edge
   }
   DistortionCoordinates_t ComputeDistortion(EVREye, float, float) override { return {}; }
   bool ComputeInverseDistortion(HmdVector2_t*, EVREye, uint32_t, float, float) override { return false; }
@@ -253,6 +265,7 @@ struct FakeHost : IVRServerDriverHost {
 // --edge: the hidden area, everything outside this oval (0..1, v down)
 constexpr float kHamX = 0.5f, kHamY = 0.47f, kHamRx = 0.515f, kHamRy = 0.55f;
 int g_ham = 0;
+bool g_busy = false, g_draws = false;
 bool hiddenAt(float u, float v) {
   const float a = (u - kHamX) / kHamRx, b = (v - kHamY) / kHamRy;
   return a * a + b * b > 1.0f;
@@ -332,12 +345,17 @@ struct World {
     }
     for (size_t i = 0; i < px.size(); i++) px[i] = (uint8_t)(255.0f * f[i]);
   }
-  void draw(const M3& r, std::vector<uint32_t>& out) const {
+  /** radius > 0: seen from z (m, along -Z) inside a sphere of that radius */
+  void draw(const M3& r, std::vector<uint32_t>& out, float z = 0.0f, float radius = 0.0f) const {
     for (UINT y = 0; y < kSize; y++)
       for (UINT x = 0; x < kSize; x++) {
         const float dx = -kLeft + (x + 0.5f) / kSize * (kLeft + kRight), dy = kUp - (y + 0.5f) / kSize * (kUp + kDown), dz = -1.0f;
-        const float wx = r.m[0][0] * dx + r.m[0][1] * dy + r.m[0][2] * dz, wy = r.m[1][0] * dx + r.m[1][1] * dy + r.m[1][2] * dz,
+        float wx = r.m[0][0] * dx + r.m[0][1] * dy + r.m[0][2] * dz, wy = r.m[1][0] * dx + r.m[1][1] * dy + r.m[1][2] * dz,
                     wz = r.m[2][0] * dx + r.m[2][1] * dy + r.m[2][2] * dz;
+        if (radius > 0.0f) {
+          const float a = wx * wx + wy * wy + wz * wz, b = wz * z, k = (-b + sqrtf(b * b + a * (radius * radius - z * z))) / a;
+          wx *= k, wy *= k, wz = z + wz * k;
+        }
         const int u = (int)((atan2f(wx, -wz) / 6.2831853f + 0.5f) * W) & (W - 1);
         const int v = std::clamp((int)((0.5f - atan2f(wy, sqrtf(wx * wx + wz * wz)) / 3.1415927f) * H), 0, H - 1);
         out[(size_t)y * kSize + x] = 0xff000000u | px[(size_t)v * W + u] * 0x010101u;
@@ -382,7 +400,7 @@ float fromCentre(UINT x, UINT y, UINT w, UINT h) {
   return sqrtf(dx * dx + dy * dy);
 }
 
-int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool slow, af::DriverConfig cfg) {
+int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool slow, af::DriverConfig cfg, bool flipOnce) {
   auto& ipc = af::IpcHub::instance();
   FakeVd vd;
   makeDevice(vd.dev, vd.ctx);
@@ -454,7 +472,8 @@ int runToggle(const char* dir, double sec, bool fg, float scale, int load, bool 
   int frames = 0;
   for (; qpcMsNow() - t0 < sec * 1000.0; frames++) {
     if (qpcMsNow() >= nextSwitch) {
-      cfg.srEnabled = !cfg.srEnabled;
+      if (flipOnce && rnd() % 2) cfg.srOnce = !cfg.srOnce;
+      else cfg.srEnabled = !cfg.srEnabled;
       cfg.jitterPx = cfg.srEnabled ? 1.0f : 0.0f;
       ipc.setConfigForTest(cfg, dir);
       lastSwitch = qpcMsNow();
@@ -601,8 +620,9 @@ int runHome(const char* dir, double sec, bool fg, af::DriverConfig cfg) {
 }  // namespace
 
 namespace {
-int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig cfg) {
+int runEdge(const char* dir, double sec, bool fg, float turn, float walk, double ms, af::DriverConfig cfg) {
   FakeVd vd;
+  vd.onlyEye = g_right;
   makeDevice(vd.dev, vd.ctx);
   ComPtr<ID3D11Device> dev;
   ComPtr<ID3D11DeviceContext> ctx;
@@ -611,8 +631,16 @@ int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig c
   constexpr int kPics = 48;
   World world;
   for (auto& v : world.px) v = (uint8_t)(100 + v * 120 / 255);
+  if (g_busy) {  // blocks of 2 degrees, 180 .. 220: the soft scene above falls under FG's static rule
+    std::mt19937 g(7);
+    std::vector<uint8_t> b((World::W / 6 + 1) * (World::H / 6 + 1));
+    for (auto& v : b) v = (uint8_t)(180 + 20 * (g() % 3));
+    for (int y = 0; y < World::H; y++)
+      for (int x = 0; x < World::W; x++) world.px[(size_t)y * World::W + x] = b[(size_t)(y / 6) * (World::W / 6 + 1) + x / 6];
+  }
   std::vector<uint32_t> pics[kPics], full[kPics];
   M3 heads[kPics];
+  float posZ[kPics];
   std::vector<uint8_t> band((size_t)kSize * kSize);  // 0 hidden, 1 the outer tenth of the visible part, 2 the rest
   for (UINT y = 0; y < kSize; y++)
     for (UINT x = 0; x < kSize; x++) {
@@ -620,12 +648,13 @@ int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig c
       band[(size_t)y * kSize + x] = hiddenAt(u, v) ? 0 : (a * a + b * b > 0.81f || std::min({u, v, 1 - u, 1 - v}) < 0.05f) ? 1 : 2;
     }
   for (int i = 0; i < kPics; i++) {
-    heads[i] = headAt(i * 22.2 * turn);
+    heads[i] = headAt(i * ms * turn);
+    posZ[i] = -0.8f * sinf((float)(walk / 0.8 * (i - kPics / 2) * ms * 0.001));
     full[i].resize((size_t)kSize * kSize);
-    world.draw(heads[i], full[i]);
+    world.draw(heads[i], full[i], posZ[i], walk > 0.0f ? 2.0f : 0.0f);
     pics[i] = full[i];
     for (size_t k = 0; k < band.size(); k++)
-      if (!band[k]) pics[i][k] = 0xff000000u;
+      if (!band[k] && !g_draws) pics[i][k] = 0xff000000u;
   }
   IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
   IVRDriverDirectModeComponent::SwapTextureSet_t eye[2];
@@ -640,13 +669,13 @@ int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig c
   hr(sync.As(&km), "sync mutex");
   struct Sum {
     double err[3] = {}, darker[3] = {};
-    uint64_t n[3] = {}, bad[3] = {};
+    uint64_t n[3] = {}, bad[3] = {}, black[3] = {};
     uint32_t shots = 0;
   } sum[3];
-  uint32_t saved = 0;
+  uint32_t saved = 0, samples = 0;
   vd.onShot = [&](const FakeVd::Shot& s, const uint8_t* px, UINT pitch) {
     int i = 0;
-    while (i < kPics && std::memcmp(heads[i].m[0], s.pose.m[0], 12)) i++;
+    while (i < kPics && (std::memcmp(heads[i].m[0], s.pose.m[0], 12) || posZ[i] != s.pose.m[2][3])) i++;
     if (i == kPics || s.w != kSize || s.out < 1 || s.out > 2) return;
     Sum& q = sum[s.out];
     q.shots++;
@@ -656,11 +685,15 @@ int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig c
         const size_t k = (size_t)y * kSize + x;
         const int b = band[k], d = (int)px[(size_t)y * pitch + x * 4 + 1] - (int)(full[i][k] >> 8 & 255);
         q.n[b]++, q.err[b] += std::abs(d), q.darker[b] += std::max(0, -d), q.bad[b] += d < -30;
-        nowBad += b && d < -30;
+        const bool black = px[(size_t)y * pitch + x * 4 + 1] < (g_busy ? 160 : 90);
+        q.black[b] += black;
+        nowBad += b && (walk > 0.0f ? black : d < -30);
       }
-    if (nowBad * 500 > band.size() && saved < 6) {
+    const bool sample = q.shots == 60 && samples++ < 2;  // one of each, to look at
+    if (sample || (nowBad * 500 > band.size() && saved < 6)) {
       char name[260];
-      snprintf(name, sizeof name, "%s\\edge_%u_out%d.pgm", dir, saved++, s.out);
+      if (sample) snprintf(name, sizeof name, "%s\\sample_out%d.pgm", dir, s.out);
+      else snprintf(name, sizeof name, "%s\\edge_%u_out%d.pgm", dir, saved++, s.out);
       if (FILE* f = nullptr; fopen_s(&f, name, "wb") == 0 && f) {
         fprintf(f, "P5\n%u %u\n255\n", s.w, s.h);
         for (UINT y = 0; y < s.h; y++)
@@ -680,6 +713,10 @@ int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig c
   }
   for (int frames = 0; qpcMsNow() - t0 < sec * 1000.0; frames++) {
     vd.check = qpcMsNow() - t0 > 3000.0;  // the engines load first
+    if (fg && !sum[2].shots && qpcMsNow() - t0 > 7000.0) {
+      printf("EDGE FAILED: no generated frame after 7 s, FG was never on\n");
+      return 1;
+    }
     const int c = frames % (2 * kPics - 2), i = c < kPics ? c : 2 * kPics - 2 - c;
     hr(km->AcquireSync(0, 1000), "sync");
     for (auto& x : eyeTex) ctx->UpdateSubresource(x.Get(), 0, nullptr, pics[i].data(), kSize * 4, 0);
@@ -691,21 +728,194 @@ int runEdge(const char* dir, double sec, bool fg, float turn, af::DriverConfig c
       l[e].bounds = {0.0f, 0.0f, 1.0f, 1.0f};
       for (int r = 0; r < 3; r++)
         for (int j = 0; j < 3; j++) l[e].mHmdPose.m[r][j] = heads[i].m[r][j];
+      l[e].mHmdPose.m[2][3] = posZ[i];
       l[e].flHmdPosePredictionTimeInSecondsFromNow = 0.025f;
     }
     vd.outOfFrame = 0;
     proxy->SubmitLayer(l);
     proxy->Present((SharedTextureHandle_t)hSync);
     proxy->PostPresent(nullptr);
-    if (fg) Sleep(8);
+    if (fg) Sleep(14);  // 45 fps: FG is on under 75 % of 90 Hz
   }
   for (int i = 0; i < 8; i++) vd.look(vd.shot[vd.shotIdx++ % 8]);
-  printf("edge: fg %d sr %d ham %d, up to %.1f deg between frames\n", fg, cfg.srEnabled, g_ham, degMax);
+  printf("edge: fg %d sr %d ham %d, up to %.1f deg between frames, walk %.1f m/s, %.1f ms\n", fg, cfg.srEnabled, g_ham, degMax, walk, ms);
   for (int o = 1; o < 3; o++)
     if (const Sum& q = sum[o]; q.shots)
-      printf("  picture %d of a frame (%u): outer part |err| %.2f, over 30 too dark %.3f %% | the rest %.2f, %.3f %%\n", o, q.shots,
-             q.err[1] / q.n[1], 100.0 * q.bad[1] / q.n[1], q.err[2] / q.n[2], 100.0 * q.bad[2] / q.n[2]);
+      printf("  picture %d of a frame (%u): outer part |err| %.2f, over 30 too dark %.3f %%, black mixed in %.3f %% | the rest %.2f, %.3f %%, %.3f %% | hidden area: |err| %.1f, black %.2f %%\n", o, q.shots,
+             q.err[1] / q.n[1], 100.0 * q.bad[1] / q.n[1], 100.0 * q.black[1] / q.n[1], q.err[2] / q.n[2], 100.0 * q.bad[2] / q.n[2],
+             100.0 * q.black[2] / q.n[2], q.err[0] / q.n[0], 100.0 * q.black[0] / q.n[0]);
   proxy.reset();
+  if (fg && !sum[2].shots) {
+    printf("EDGE FAILED: no generated frame, FG was never on\n");
+    return 1;
+  }
+  return 0;
+}
+
+/** FgPolicy alone: a headset, an app and VD's pacing, all made up. */
+struct PolicyRun {
+  double sec = 60, hz = 90, hz2 = 0, hz2At = 0;  // hz2: the refresh rate from hz2At s on
+  double costMs = 5;                             // the app's own frame time
+  double compSec = 5;                            // SteamVR's own frames first
+  double hitchEvery = 0;                         // s: one frame of 40..90 ms
+  bool vsync = false;                            // the app's frames start on a vsync
+  double loadAt = -1;                            // s: one interval of 400 ms
+  af::FgPolicy::Mode mode = af::FgPolicy::Mode::Balanced;
+  double reported = 0;                           // what SteamVR says, 0 = hz
+  uint32_t seed = 7;
+  // results
+  int ons = 0, hzEnd = 0;
+  double foundAt = -1, doubled = 0, doubledLate = 0;  // s the rate was right for good; share of app frames (all / last half)
+  bool onAfterLoad = false;
+  double debt_ = 0;
+
+  PolicyRun& run() {
+    af::FgPolicy p;
+    p.setReported(reported > 0 ? reported : hz);
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> jit(0.0, 0.13);  // of a vsync: 1.8 ms at 72 Hz, 1.4 at 90 (recordings: 1.8, 0.3-1.3)
+    std::uniform_real_distribution<double> hitch(40.0, 90.0);
+    using F = af::RefreshRate::Frame;
+    double t = 0, shown = 0, nextHitch = compSec + hitchEvery;
+    F last = F::Compositor;
+    int64_t seq = 0, app = 0, dbl = 0, appLate = 0, dblLate = 0;
+    bool loaded = false;
+    while (t < sec * 1000.0) {
+      const double hzNow = hz2 > 0 && t >= hz2At * 1000.0 ? hz2 : hz, V = 1000.0 / hzNow;
+      const int want = last == F::Doubled ? 2 : 1;
+      double next;
+      if (last == F::Compositor) next = t + V;
+      else if (vsync) next = (std::floor(t / V + 1e-6) + std::max<double>(want, std::ceil(costMs / V - 1e-6))) * V;
+      else next = t + std::max(want * V, costMs);
+      if (vsync && last == F::App && costMs > V) {  // a rate between two whole numbers of vsyncs: some frames take one more
+        debt_ += costMs / V - std::floor(costMs / V);
+        next = (std::floor(t / V + 1e-6) + std::floor(costMs / V) + (debt_ >= 1.0 ? 1 : 0)) * V;
+        if (debt_ >= 1.0) debt_ -= 1.0;
+      }
+      if (hitchEvery > 0 && t > nextHitch * 1000.0) next = t + hitch(rng), nextHitch += hitchEvery;
+      if (loadAt > 0 && !loaded && t > loadAt * 1000.0) next = t + 400.0, loaded = true;
+      const bool justLoaded = next - t >= 400.0;
+      t = next;
+      const double at = t + (vsync ? 0.2 : 1.0) * jit(rng) * V, dt = at - shown;  // Present comes a little early or late
+      shown = at;
+      if (p.present(++seq, dt, seq > 1, last)) foundAt = -1;
+      if (p.refresh().hz() == (int)hzNow) {
+        if (foundAt < 0) foundAt = t / 1000.0;
+      } else foundAt = -1;
+      const bool comp = t < compSec * 1000.0;
+      if (last == F::Doubled) p.ready(costMs);
+      const bool was = p.on();
+      if (!comp) p.step(true, mode, true);
+      ons += p.on() && !was;
+      if (justLoaded) onAfterLoad = p.on();
+      last = comp ? F::Compositor : p.on() ? F::Doubled : F::App;
+      if (!comp) {
+        const bool late = t > sec * 500.0;
+        app++, dbl += p.on(), appLate += late, dblLate += late && p.on();
+      }
+    }
+    hzEnd = p.refresh().hz();
+    doubled = app ? (double)dbl / app : 0;
+    doubledLate = appLate ? (double)dblLate / appLate : 0;
+    return *this;
+  }
+};
+
+bool policyRules() {
+  bool all = true;
+  auto check = [&](const char* what, const PolicyRun& r, bool ok) {
+    printf("  %-62s %3d Hz (right from %6.1f s), on %2d times, doubled %3.0f %% (2nd half %3.0f %%)  %s\n", what, r.hzEnd, r.foundAt,
+           r.ons, 100 * r.doubled, 100 * r.doubledLate, ok ? "ok" : "WRONG");
+    all &= ok;
+  };
+  PolicyRun r;
+  using Mode = af::FgPolicy::Mode;
+  for (const Mode mode : {Mode::Aggressive, Mode::Balanced}) {
+    const char* name = mode == Mode::Aggressive ? "aggressive" : "balanced";
+    for (const double hz : {72.0, 80.0, 90.0, 120.0}) {
+      char s[80];
+      snprintf(s, sizeof s, "%s, %.0f Hz, light app, a hitch every 3 s", name, hz);
+      for (uint32_t seed = 1; seed <= 5; seed++) {
+        r = PolicyRun{.sec = 600, .hz = hz, .hitchEvery = 3, .mode = mode, .seed = seed}.run();
+        check(s, r, r.hzEnd == (int)hz && r.foundAt < 4 && r.doubled < (mode == Mode::Aggressive ? 0.05 : 1e-9));
+      }
+      const double stay = mode == Mode::Aggressive ? 0.97 : 0.84, on = mode == Mode::Aggressive ? 0.82 : 0.68;
+      snprintf(s, sizeof s, "%s, %.0f Hz, app at %.0f %% of it", name, hz, 100 * stay);
+      r = PolicyRun{.sec = 120, .hz = hz, .costMs = 1000 / hz / stay, .mode = mode}.run();
+      check(s, r, r.hzEnd == (int)hz && r.doubled < 0.05);
+      snprintf(s, sizeof s, "%s, %.0f Hz, app at %.0f %% of it", name, hz, 100 * on);
+      r = PolicyRun{.sec = 120, .hz = hz, .costMs = 1000 / hz / on, .mode = mode}.run();
+      check(s, r, r.hzEnd == (int)hz && r.ons == 1 && r.doubled > 0.98);
+      snprintf(s, sizeof s, "%s, %.0f Hz, app at 60 %% of it, locked to the vsync", name, hz);
+      r = PolicyRun{.sec = 120, .hz = hz, .costMs = 1000 / hz / 0.6, .vsync = true, .mode = mode}.run();
+      check(s, r, r.hzEnd == (int)hz && r.ons == 1 && r.doubled > 0.98);
+    }
+  }
+  // the headset at 72 Hz while SteamVR says 90 (PICO 4 on a low battery)
+  for (uint32_t seed = 1; seed <= 5; seed++) {
+    r = PolicyRun{.sec = 600, .hz = 72, .reported = 90, .seed = seed}.run();
+    check("balanced, 72 Hz reported as 90, light app", r, r.hzEnd == 72 && r.doubled < 0.05);
+  }
+  r = PolicyRun{.sec = 120, .hz = 72, .costMs = 1000.0 / 58, .reported = 90}.run();
+  check("balanced, 72 Hz reported as 90, app at 58 fps", r, r.hzEnd == 72 && r.ons == 1 && r.doubled > 0.98);
+  r = PolicyRun{.sec = 600, .hz = 72, .mode = Mode::Aggressive, .reported = 90}.run();
+  check("aggressive, 72 Hz reported as 90, light app: on nearly always", r, r.hzEnd == 72 && r.doubled > 0.9);
+  // the rate found from the frames (for the time of the generated frame)
+  r = PolicyRun{.sec = 300, .hz = 90, .hz2 = 72, .hz2At = 60, .mode = Mode::Aggressive}.run();
+  check("90 -> 72 Hz while playing with FG, light app", r, r.hzEnd == 72 && r.foundAt < 90);
+  r = PolicyRun{.sec = 300, .hz = 72, .hz2 = 90, .hz2At = 60, .reported = 90}.run();
+  check("72 -> 90 Hz while playing", r, r.hzEnd == 90 && r.foundAt < 63);
+  r = PolicyRun{.sec = 900, .hz = 90, .costMs = 1000.0 / 72}.run();
+  check("90 Hz, app held to 72 fps: must not pass for 72 Hz", r, r.hzEnd == 90 && r.foundAt < 1 && !r.ons);
+  r = PolicyRun{.sec = 900, .hz = 90, .costMs = 2000.0 / 72}.run();
+  check("90 Hz, heavy app at 36 fps: must not pass for 72 Hz", r, r.hzEnd == 90 && r.foundAt < 1 && r.doubled > 0.98);
+  r = PolicyRun{.sec = 60, .hz = 90, .costMs = 18, .loadAt = 30}.run();
+  check("a load turns FG off", r, r.ons == 2 && !r.onAfterLoad);
+  printf("policy: %s\n", all ? "OK" : "FAILED");
+  return all;
+}
+
+/** The rate found in a recording; for its switches to on: would the rule have made them (with the next 3 intervals)? */
+int policyReplay(const char* path) {
+  FILE* f = nullptr;
+  if (fopen_s(&f, path, "r") || !f) return printf("cannot read %s\n", path), 1;
+  struct R {
+    long long seq;
+    double t;
+    unsigned flags;
+    double rdy;
+  };
+  std::vector<R> v;
+  for (R r; fscanf_s(f, "%lld %lf %u %lf", &r.seq, &r.t, &r.flags, &r.rdy) == 4;) v.push_back(r);
+  fclose(f);
+  using T = af::PoseTrace;
+  using F = af::RefreshRate::Frame;
+  auto kind = [](const R& r) { return r.flags & T::kDoubled ? F::Doubled : r.flags & T::kCompositor ? F::Compositor : F::App; };
+  af::FgPolicy p;
+  int switches = 0, kept = 0, keptA = 0;
+  std::vector<double> single;
+  for (size_t i = 1; i < v.size(); i++) {
+    const bool next = v[i].seq == v[i - 1].seq + 1;
+    const double dt = v[i].t - v[i - 1].t;
+    if (!next) single.clear();
+    if (p.present(v[i].seq, next ? dt : 0.0, next, kind(v[i - 1])))
+      printf("  %7.1f s: %d Hz\n", (v[i].t - v[0].t) / 1000, p.refresh().hz());
+    if (next && v[i].rdy > 0) p.ready(v[i].rdy);
+    if (next && kind(v[i - 1]) != F::Doubled && dt > 0 && dt <= 100) single.push_back(dt);
+    if (next && (v[i].flags & T::kFgOn) && !(v[i - 1].flags & T::kFgOn)) {
+      if (single.size() >= 8) {
+        double sum = 0, worst = 0;
+        for (size_t k = single.size() - 8; k < single.size(); k++) sum += single[k], worst = std::max(worst, single[k]);
+        const double all = sum / 8, mean = (sum - worst) / 7, limit = p.onMs(af::FgPolicy::Mode::Balanced);
+        switches++, kept += mean >= limit, keptA += mean >= p.onMs(af::FgPolicy::Mode::Aggressive);
+        printf("  %7.1f s: FG on, mean of 8 %.1f ms, without the slowest %.1f, limit %.1f: %s\n", (v[i].t - v[0].t) / 1000, all, mean,
+               limit, mean >= limit ? "on" : "stays off");
+      }
+      single.clear();
+    }
+    if (!(v[i].flags & T::kFgOn) && (v[i - 1].flags & T::kFgOn)) single.clear();
+  }
+  printf("%s: %zu frames, %d Hz at the end, of %d switches to on balanced keeps %d, aggressive %d\n", path, v.size(), p.refresh().hz(), switches, kept, keptA);
   return 0;
 }
 
@@ -1086,6 +1296,63 @@ int runMerge(const char* dir, bool fg, af::DriverConfig cfg) {
 }
 
 /** --mergebench: GPU time of the output copies with and without overlays, both eyes of one Present. */
+int runFillBench() {
+  FakeVd vd;
+  makeDevice(vd.dev, vd.ctx);
+  af::D3D11Bridge br;
+  IVRDriverDirectModeComponent::SwapTextureSetDesc_t sd{kSize, kSize, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1};
+  IVRDriverDirectModeComponent::SwapTextureSet_t eye[2];
+  std::vector<uint32_t> app((size_t)kSize * kSize);
+  for (UINT y = 0; y < kSize; y++)
+    for (UINT x = 0; x < kSize; x++)
+      app[(size_t)y * kSize + x] = hiddenAt((x + 0.5f) / kSize, (y + 0.5f) / kSize) ? 0xff000000u : 0xff000000u | (x * 7 + y * 3) % 128 * 0x010101u + 0x404040u;
+  for (auto& e : eye) {
+    vd.CreateSwapTextureSet(1, &sd, &e);
+    vd.ctx->UpdateSubresource(vd.tex[e.rSharedTextureHandles[0]].Get(), 0, nullptr, app.data(), kSize * 4, 0);
+  }
+  vd.ctx->Flush();
+  if (!br.init() || !br.ensureOutputSize(&vd, kSize, kSize, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1)) return 1;
+  br.setNoWait(true);
+  g_ham = 1;
+  const auto mesh = hiddenMesh();
+  for (int e = 0; e < 2; e++) br.setHiddenArea(e, mesh.data(), (uint32_t)mesh.size());
+  const double b0 = qpcMsNow();
+  br.setEdgeFill(true);
+  br.ingestEyePair(eye[0].rSharedTextureHandles[0], eye[1].rSharedTextureHandles[0], 0, 0);
+  br.fillHidden();
+  printf("fillbench: %u x %u, both eyes; the first time %.1f ms on the CPU\n", kSize, kSize, qpcMsNow() - b0);
+  ComPtr<ID3D11Query> dj, ts[2];
+  D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+  hr(br.device()->CreateQuery(&qd, &dj), "query");
+  qd.Query = D3D11_QUERY_TIMESTAMP;
+  for (auto& t : ts) hr(br.device()->CreateQuery(&qd, &t), "query");
+  std::vector<double> gpu, cpu;
+  for (int i = 0; i < 400; i++) {
+    if (!br.ingestEyePair(eye[0].rSharedTextureHandles[0], eye[1].rSharedTextureHandles[0], 0, 0)) return 1;
+    br.context()->Begin(dj.Get());
+    br.context()->End(ts[0].Get());
+    const double c0 = qpcMsNow();
+    br.fillHidden();
+    const double c1 = qpcMsNow();
+    br.context()->End(ts[1].Get());
+    br.context()->End(dj.Get());
+    br.finishFrame();
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+    UINT64 t[2] = {};
+    while (br.context()->GetData(dj.Get(), &d, sizeof d, 0) == S_FALSE) Sleep(0);
+    for (int k = 0; k < 2; k++)
+      while (br.context()->GetData(ts[k].Get(), &t[k], sizeof t[k], 0) == S_FALSE) Sleep(0);
+    if (!d.Disjoint && i >= 50) gpu.push_back(1000.0 * (double)(t[1] - t[0]) / (double)d.Frequency), cpu.push_back(c1 - c0);
+    Sleep(2);
+  }
+  std::sort(gpu.begin(), gpu.end());
+  std::sort(cpu.begin(), cpu.end());
+  printf("  GPU median %.3f ms, 95 %% %.3f ms | CPU median %.3f ms, 95 %% %.3f ms\n", gpu[gpu.size() / 2], gpu[gpu.size() * 95 / 100],
+         cpu[cpu.size() / 2], cpu[cpu.size() * 95 / 100]);
+  br.shutdown();
+  return 0;
+}
+
 int runMergeBench() {
   FakeVd vd;
   makeDevice(vd.dev, vd.ctx);
@@ -1150,6 +1417,15 @@ int runMergeBench() {
 }
 }  // namespace
 
+/** Without FG or SR the rest of a run says nothing (2027-01-02: a whole comparison was made that way): stop at once, rc 3. */
+void abortIfHopeless(const char* msg) {
+  for (const char* s : {"engine load failed", "without SR engine", "VK_ERROR_", "sr_once needs"})
+    if (strstr(msg, s)) {
+      printf("ABORTED: %s\n", msg);
+      TerminateProcess(GetCurrentProcess(), 3);
+    }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "af_pose_trace_test <dir> [--sec 12] [--fg] [--sr] [--good] [--off] [--opens N]\n");
@@ -1164,8 +1440,10 @@ int main(int argc, char** argv) {
   }
   double sec = 12.0;
   int opens = 1;
-  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, home = false, overlay = false, merge = false, mergebench = false, nosr = false, timing = false;
+  bool fg = false, sr = false, good = false, off = false, toggle = false, slow = false, matrix = false, queue = false, edge = false, home = false, overlay = false, merge = false, mergebench = false, fillbench = false, nofill = false, nosr = false, timing = false, once = false, flipOnce = false;
   float scale = 1.0f, turn = 1.0f;
+  float walk = 0.0f;
+  double edgeMs = 22.2;
   int load = 0;
   uint32_t extra = 0;
   for (int i = 2; i < argc; i++) {
@@ -1179,6 +1457,8 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--slow") slow = true;
     else if (std::string(argv[i]) == "--matrix") matrix = true;
     else if (std::string(argv[i]) == "--queue") queue = true;
+    else if (std::string(argv[i]) == "--policy")
+      return i + 1 < argc ? policyReplay(argv[i + 1]) : policyRules() ? 0 : 1;
     else if (std::string(argv[i]) == "--timing") timing = true;
     else if (std::string(argv[i]) == "--extra" && i + 1 < argc) extra = (uint32_t)atoi(argv[++i]);
     else if (std::string(argv[i]) == "--edge") edge = true;
@@ -1189,6 +1469,15 @@ int main(int argc, char** argv) {
     else if (std::string(argv[i]) == "--nosr") nosr = true;
     else if (std::string(argv[i]) == "--ham" && i + 1 < argc) g_ham = atoi(argv[++i]);
     else if (std::string(argv[i]) == "--turn" && i + 1 < argc) turn = (float)atof(argv[++i]);
+    else if (std::string(argv[i]) == "--busy") g_busy = true;
+    else if (std::string(argv[i]) == "--once") once = true;
+    else if (std::string(argv[i]) == "--right") g_right = true;
+    else if (std::string(argv[i]) == "--fliponce") flipOnce = true;
+    else if (std::string(argv[i]) == "--draws") g_draws = true;
+    else if (std::string(argv[i]) == "--nofill") nofill = true;
+    else if (std::string(argv[i]) == "--fillbench") fillbench = true;
+    else if (std::string(argv[i]) == "--walk" && i + 1 < argc) walk = (float)atof(argv[++i]);
+    else if (std::string(argv[i]) == "--ms" && i + 1 < argc) edgeMs = atof(argv[++i]);
     else if (std::string(argv[i]) == "--size" && i + 1 < argc) kSize = (UINT)atoi(argv[++i]) & ~3u;
     else if (std::string(argv[i]) == "--scale" && i + 1 < argc) scale = (float)atof(argv[++i]);
     else if (std::string(argv[i]) == "--load" && i + 1 < argc) load = atoi(argv[++i]);
@@ -1196,12 +1485,13 @@ int main(int argc, char** argv) {
   timeBeginPeriod(1);
   setvbuf(stdout, nullptr, _IONBF, 0);
   auto& ipc = af::IpcHub::instance();
-  ipc.setEcho(true);
+  ipc.setEcho(true, abortIfHopeless);
   af::DriverConfig cfg;
   cfg.mode = fg ? "fg" : "double_blend";
   cfg.captureDir = "models\\captures";
   cfg.poseTrace = !off;
   cfg.srEnabled = sr;
+  cfg.srOnce = once;
   if (matrix) cfg.srPath = "matrix";
   ipc.setConfigForTest(cfg, argv[1]);
   static FakeContext vrctx;
@@ -1210,6 +1500,7 @@ int main(int argc, char** argv) {
   g_realDisplay = &disp;
   if (timing) return runTiming(argv[1], cfg);
   if (mergebench) return runMergeBench();
+  if (fillbench) return runFillBench();
   if (merge) {
     cfg.poseTrace = false;
     ipc.setConfigForTest(cfg, argv[1]);
@@ -1227,8 +1518,9 @@ int main(int argc, char** argv) {
     cfg.mode = fg ? "fg" : "passthrough";
     cfg.poseTrace = false;
     cfg.srEnabled = !nosr;
+    cfg.edgeFill = !nofill;
     ipc.setConfigForTest(cfg, argv[1]);
-    return runEdge(argv[1], sec, fg, turn, cfg);
+    return runEdge(argv[1], sec, fg, turn, walk, edgeMs, cfg);
   }
   if (home) {
     cfg.mode = fg ? "fg" : "passthrough";
@@ -1243,7 +1535,7 @@ int main(int argc, char** argv) {
     cfg.srEnabled = true;
     cfg.jitterPx = 1.0f;
     ipc.setConfigForTest(cfg, argv[1]);
-    return runToggle(argv[1], sec, fg, scale, load, slow, cfg);
+    return runToggle(argv[1], sec, fg, scale, load, slow, cfg, flipOnce);
   }
 
   FakeVd vd;

@@ -31,6 +31,7 @@ struct Entry {
   double matrixMs = 0, compatMs = 0;
   bool fg = false;
   std::string fgReason;
+  std::string detail;  // a trial crashed or hung: at which step, in which DLLs (for the log and the bug report)
 };
 
 inline std::string hex64(uint64_t v) {
@@ -94,6 +95,7 @@ inline std::vector<Entry> loadResults(const std::filesystem::path& path) {
       e.matrix = g[i]["matrix"].str(); e.matrixReason = g[i]["matrix_reason"].str();
       e.matrixMs = g[i]["matrix_ms"].num(); e.compatMs = g[i]["compat_ms"].num();
       e.fg = g[i]["fg"].b; e.fgReason = g[i]["fg_reason"].str();
+      e.detail = g[i]["detail"].str();  // "" in files from before 2027-01-03
       const Json& m = g[i]["models"];
       for (size_t k = 0; k < m.size(); k++) e.models.push_back(m[k].str());
       out.push_back(e);

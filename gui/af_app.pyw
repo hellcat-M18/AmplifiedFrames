@@ -37,7 +37,7 @@ import bug_report
 import i18n
 from i18n import N_, tr
 
-APP_VERSION = "0.1.0-pre7-1"  # the next release; shown in bug reports
+APP_VERSION = "0.1.0-pre8"  # the next release; shown in bug reports
 
 # ---------------------------------------------------------------------------
 # Paths & IPC constants (shared with the driver, driver/af_ipc.cpp)
@@ -201,10 +201,12 @@ def describe_gpu(g: dict, tr=english) -> str:
     matrix = tr("Matrix path: {state}", state=tr(state))
     if tr is english and g.get("matrix_reason") not in (None, "", state):
         matrix += f" ({g['matrix_reason']})"
+    if tr is english and g.get("detail"):  # a trial crashed or hung: where
+        matrix += f"\nCheck stopped at: {g['detail']}"
     return f"{g.get('name', 'GPU')}\n{txt}\n{fg}\n{matrix}"
 
 
-# NVIDIA's Release 615 drivers get the matrix path wrong (616.92 and 617.42 did, on 3060 Ti and 4090; fine from this one on)
+# NVIDIA's Release 615 drivers get the matrix path wrong (616.92 and 617.42 did, on 3060 Ti, 4090 and 5080; fine from this one on)
 NVIDIA_GOOD_DRIVER = "621.47"
 
 
@@ -592,6 +594,11 @@ def norm_path_str(p: str | Path) -> str:
     return os.path.normcase(os.path.normpath(str(p)))
 
 
+# 2027-01-02: balanced became the default. Every older config says "aggressive", chosen or not, so it is moved over once;
+# a config with this key is left alone, also when it says "aggressive" again.
+FG_POLICY_REV = 2
+
+
 def load_config() -> dict:
     """config.json shared with the driver. Keys the GUI does not show (vk_queue, net_size, verbose_log, ...) are kept
     as they are and sent along; the driver has its own defaults for them."""
@@ -600,8 +607,10 @@ def load_config() -> dict:
         "mode": "fg",
         "fg_model": DEFAULT_FG_MODEL,
         "fg_backend": "auto",
-        "fg_policy": "aggressive",
+        "fg_policy": "balanced",
+        "fg_policy_rev": FG_POLICY_REV,
         "fg_off_dashboard": False,
+        "sr_once": True,
         "sr_enabled": True,
         "sr_model": DEFAULT_SR_MODEL,
         "sr_path": "compat",
@@ -619,6 +628,8 @@ def load_config() -> dict:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 cfg.update(data)
+                if "fg_policy_rev" not in data and cfg["fg_policy"] == "aggressive":
+                    cfg["fg_policy"] = "balanced"
         except Exception:
             pass
     for k in OBSOLETE_CONFIG_KEYS:
@@ -1720,10 +1731,12 @@ class AmplifiedFramesWindow(ctk.CTk):
 
         # ---- runtime ----
         sec = self._option_card(page, tr("Runtime Behavior"), row=2)
-        self.var_fg_policy = ctk.StringVar(value="aggressive")
-        self._option_row(sec, 1, tr("FG Policy"), self._option_menu(sec, ["aggressive", "adaptive"], self.var_fg_policy, width=145))
+        self.var_fg_policy = ctk.StringVar(value="balanced")
+        self._option_row(sec, 1, tr("FG Policy"), self._option_menu(sec, ["aggressive", "balanced", "adaptive"], self.var_fg_policy, width=145))
         self.var_hud_overlay = ctk.BooleanVar(value=False)
-        self._check_row(sec, 2, tr("Show Performance HUD in VR"), self.var_hud_overlay, last=True, pady_top=4)
+        self._check_row(sec, 2, tr("Show Performance HUD in VR"), self.var_hud_overlay, pady_top=4)
+        self.var_sr_once = ctk.BooleanVar(value=False)
+        self._check_row(sec, 3, tr("Lightweight upscaling"), self.var_sr_once, last=True)
 
         # ---- GPU ----
         sec = self._option_card(page, tr("GPU Compatibility"), row=3)
@@ -1911,10 +1924,11 @@ class AmplifiedFramesWindow(ctk.CTk):
         rcas_pct = round(max(0.0, min(1.0, float(c.get("sr_rcas", DEFAULT_SR_RCAS)))) * 100.0 / 5.0) * 5.0
         self.var_sr_rcas.set(rcas_pct)
         self.lbl_sr_rcas_val.configure(text=f"{int(rcas_pct)}%")
-        self.var_fg_policy.set(str(c.get("fg_policy", "aggressive")))
+        self.var_fg_policy.set(str(c.get("fg_policy", "balanced")))
         self.var_autolaunch.set(bool(c.get("autolaunch_steamvr", True)))
         self.var_exit_with_steamvr.set(bool(c.get("exit_with_steamvr", True)))
         self.var_hud_overlay.set(bool(c.get("hud_overlay_enabled", False)))
+        self.var_sr_once.set(bool(c.get("sr_once", True)))
         self.var_sr_path.set(SR_PATH_FROM_ID.get(str(c.get("sr_path")), "compatibility"))
         lang = str(c.get("ui_language", "auto"))
         self.var_language.set(i18n.LANGUAGES.get(lang, i18n.LANGUAGES["auto"]))
@@ -1994,6 +2008,7 @@ class AmplifiedFramesWindow(ctk.CTk):
         c["autolaunch_steamvr"] = bool(self.var_autolaunch.get())
         c["exit_with_steamvr"] = bool(self.var_exit_with_steamvr.get())
         c["hud_overlay_enabled"] = bool(self.var_hud_overlay.get())
+        c["sr_once"] = bool(self.var_sr_once.get())
         save_config(c)
         self._send_to_driver(c)
         self._apply_render_scale()
@@ -2100,10 +2115,18 @@ class AmplifiedFramesWindow(ctk.CTk):
         self._refresh_status_indicators()
         self.after(2000, self._periodic_driver_check)
 
+    def _save_new_defaults(self):
+        """What load_config filled in or moved over, for the driver, which reads the file itself."""
+        old = CONFIG_PATH.read_text(encoding="utf-8", errors="replace") if CONFIG_PATH.exists() else ""
+        if '"fg_policy_rev"' in old:
+            return
+        save_config(self.cfg)  # first start: without a file the driver only passes through
+        if '"aggressive"' in old:
+            self._append_log("[App] FG policy: aggressive -> balanced, the new default")
+
     def auto_enable_driver(self):
         """At a normal start of the app (main()), not in the console checks."""
-        if not CONFIG_PATH.exists():
-            save_config(self.cfg)  # first start: the driver reads the defaults too (without a file it only passes through)
+        self._save_new_defaults()
         result, msg = auto_register_driver(self.cfg)
         if msg:
             self._append_log(f"[App] {msg}")
@@ -2741,7 +2764,21 @@ def _selftest_auto_matrix(app: AmplifiedFramesWindow, play, saved):
 def run_selftest() -> int:
     i18n.check(Path(__file__))
     with _own_folder() as tmp:
+        # "aggressive" of an older version becomes "balanced" once; the other choices stay, and a new choice does too
+        assert load_config()["fg_policy"] == "balanced"
+        for old, new in (({"fg_policy": "adaptive"}, "adaptive"), ({"fg_policy": "aggressive", "fg_policy_rev": 2}, "aggressive"),
+                         ({}, "balanced"), ({"fg_policy": "aggressive", "sr_rcas": 0.4, "net_size": 960}, "balanced")):
+            CONFIG_PATH.write_text(json.dumps(old), encoding="utf-8")
+            assert load_config()["fg_policy"] == new, old
         app = AmplifiedFramesWindow()
+        assert app.var_fg_policy.get() == "balanced"
+        app._save_new_defaults()
+        on_disk = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        assert (on_disk["fg_policy"], on_disk["fg_policy_rev"], on_disk["sr_rcas"], on_disk["net_size"]) == ("balanced", 2, 0.4, 960)
+        app.var_fg_policy.set("aggressive")
+        app._on_setting_changed()
+        app._save_new_defaults()
+        assert load_config()["fg_policy"] == "aggressive"
         app._set_language("en")
         app.update()
         for tab in ("Log", "Options", "Main"):
@@ -2750,6 +2787,11 @@ def run_selftest() -> int:
         def saved(key: str):
             return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))[key]
 
+        assert app.cfg["sr_once"]
+        for on in (False, True):
+            app.var_sr_once.set(on)
+            app._on_setting_changed()
+            assert saved("sr_once") == on and load_config()["sr_once"] == on
         # the matrix path: only a check that found no problem switches the setting
         assert app.cfg["sr_path"] == "compat"
         app._on_setting_changed()

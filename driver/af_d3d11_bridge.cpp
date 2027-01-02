@@ -61,7 +61,7 @@ void main(uint3 g : SV_DispatchThreadID) {
 // is written instead (no motion for the generator there). Before, the clamped edge or the hidden area's stale content
 // came in at the edge of the view on large rotations (heavy worlds, low frame rate).
 const char* kWarpHLSL = R"(
-cbuffer C : register(b0) { uint w; uint h; uint useMask; uint pad1; float4 proj; float4 a0; float4 a1; float4 a2; };
+cbuffer C : register(b0) { uint w; uint h; uint useMask; uint markCur; float4 proj; float4 a0; float4 a1; float4 a2; };
 Texture2D<float4> srcT : register(t0);
 Texture2D<float4> curT : register(t1);
 Texture2D<float> hamT : register(t2);  // 1 = hidden area (quarter resolution)
@@ -81,7 +81,95 @@ void main(uint3 g : SV_DispatchThreadID) {
     bad = any(uv < 0.0) || any(uv > 1.0);
     if (!bad && useMask) bad = hamT.SampleLevel(samp, uv, 0) > 0.0;  // bilinear: next to the hidden area counts too
   }
-  outT[g.xy] = float4(bad ? curT[g.xy].rgb : srcT.SampleLevel(samp, uv, 0).rgb, 1.0);
+  outT[g.xy] = float4(bad ? curT[g.xy].rgb : srcT.SampleLevel(samp, uv, 0).rgb, bad && markCur ? 0.0 : 1.0);
+}
+)";
+
+// 2027-01-02: the hidden area (the headset's stencil: the app draws nothing there) filled from the visible part's edge.
+// The headset turns a frame to the head's newest direction; on a fast turn at a low frame rate the hidden area then comes
+// into view, and its black flickers at the edge. All of it runs on the app's picture, before FG and SR:
+//   strip   the colours just inside the edge, by the angle around the picture's middle (a 1D picture), and its mips
+//   check   is the hidden area black at all? If not (the mesh does not fit, or the app draws there) nothing is filled
+//   fill    a hidden pixel takes the strip's colour at its angle, blurred more the farther out it is
+constexpr uint32_t kFillAngles = 2048, kFillMips = 7, kFillPoints = 128, kFillTile = 32, kFillBand = 64;
+struct alignas(16) FillCB {
+  float w, h, angles, points;
+};
+const char* kFillCommonHLSL = R"(
+cbuffer C : register(b0) { float2 size; float angles; float points; };
+static const float kTau = 6.2831853, kInset = 3.0;  // the last pixels before the edge can be half black
+)";
+const char* kFillStripHLSL = R"(
+Texture2D<float4> ringT : register(t0);
+Texture2D<float2> edgeT : register(t1);  // x: where the hidden area starts (px from the middle), y: that or the picture's rim
+SamplerState samp : register(s0);
+RWTexture2D<float4> outT[7] : register(u0);  // kFillMips: one group makes all levels of its 64 angles
+groupshared float3 gs[64];
+[numthreads(64, 1, 1)]
+void main(uint3 g : SV_DispatchThreadID, uint i : SV_GroupIndex) {
+  float r = edgeT[uint2(g.x, 0)].y - kInset;
+  float3 sum = 0;
+  for (int k = 0; k < 4; k++) {
+    float a = (g.x + (k & 1 ? 0.75 : 0.25)) / angles * kTau;
+    float2 p = 0.5 * size + float2(cos(a), sin(a)) * (r - (k & 2 ? 2.5 : 0.5));
+    sum += ringT.SampleLevel(samp, p / size, 0).rgb;
+  }
+  gs[i] = 0.25 * sum;
+  outT[0][uint2(g.x, 0)] = float4(gs[i], 1);
+  [unroll] for (uint l = 1; l < 7; l++) {
+    GroupMemoryBarrierWithGroupSync();
+    if (i % (1u << l) == 0) {
+      gs[i] = 0.5 * (gs[i] + gs[i + (1u << (l - 1))]);
+      outT[l][uint2(g.x >> l, 0)] = float4(gs[i], 1);
+    }
+  }
+}
+)";
+const char* kFillCheckHLSL = R"(
+Texture2D<float4> ringT : register(t0);
+Texture2D<float4> stripT : register(t1);
+StructuredBuffer<float2> ptT : register(t2);  // places well inside the hidden area (uv)
+SamplerState samp : register(s0);
+RWStructuredBuffer<float4> state : register(u0);  // fill or not, the part that is black, brightness there, at the edge
+[numthreads(1, 1, 1)]
+void main() {
+  const float3 luma = float3(0.299, 0.587, 0.114);
+  float rim = 0;
+  for (uint k = 0; k < 32; k++) rim += dot(stripT.Load(int3(k, 0, 6)).rgb, luma) / 32.0;
+  float black = 0, mean = 0;
+  for (uint i = 0; i < (uint)points; i++) {
+    float y = dot(ringT.SampleLevel(samp, ptT[i], 0).rgb, luma);
+    mean += y / points;
+    black += y <= max(0.03, 0.25 * rim) ? 1.0 / points : 0.0;
+  }
+  state[0] = float4(black >= (state[0].x > 0.5 ? 0.8 : 0.9) ? 1 : 0, black, mean, rim);
+}
+)";
+const char* kFillHLSL = R"(
+Texture2D<float4> ringT : register(t0);
+Texture2D<float2> edgeT : register(t1);
+Texture2D<float4> stripT : register(t2);
+Texture2D<float> hamT : register(t3);
+StructuredBuffer<uint2> tileT : register(t4);
+StructuredBuffer<float4> state : register(t5);
+SamplerState samp : register(s0);
+SamplerState around : register(s1);
+RWTexture2D<unorm float4> outT : register(u0);
+[numthreads(32, 32, 1)]
+void main(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
+  uint2 q = tileT[gid.x] + lid.xy;
+  if (any(q >= (uint2)size)) return;
+  float3 col = ringT[q].rgb;
+  float2 p = q + 0.5, d = p - 0.5 * size;
+  float u = frac(atan2(d.y, d.x) / kTau), x = u * angles - 0.5;
+  uint n = (uint)angles, i = (uint)(floor(x) + angles) % n;
+  float edge = lerp(edgeT[uint2(i, 0)].x, edgeT[uint2((i + 1) % n, 0)].x, x - floor(x));
+  float t = length(d) - (edge - kInset);
+  // blurred over about half the distance to the edge, never finer than the angles
+  float lod = log2(1.0 + t * angles / (kTau * min(size.x, size.y)));
+  if (state[0].x > 0.5 && t > 0.0 && (t < 8.0 || hamT.SampleLevel(samp, p / size, 0) > 0.0))
+    col = stripT.SampleLevel(around, float2(u, 0.5), lod).rgb;
+  outT[q] = float4(col, 1);
 }
 )";
 
@@ -127,7 +215,7 @@ struct alignas(16) OverlayCB {
 };
 
 struct alignas(16) WarpCB {
-  uint32_t w, h, pad0, pad1;
+  uint32_t w, h, useMask, markCur;  // markCur (sr_once): alpha 0 where the current frame stands in
   float proj[4];
   float a[3][4];
 };
@@ -245,6 +333,12 @@ void D3D11Bridge::shutdown() {
   csWarp_.Reset();
   cbWarp_.Reset();
   sampLinear_.Reset();
+  fillState_ = 0;
+  csFillStrip_.Reset();
+  csFillCheck_.Reset();
+  csFill_.Reset();
+  cbFill_.Reset();
+  sampAround_.Reset();
   overlays_.clear();
   ovlState_ = 0;
   vsOverlay_.Reset();
@@ -714,11 +808,17 @@ bool D3D11Bridge::ensureOutputSize(vr::IVRDriverDirectModeComponent* real, uint3
   uint32_t normSamples = samples ? samples : 1;
   const bool sr = srFlag < 0 ? (outW != w || outH != h) : srFlag != 0;
   if (outW < w || outH < h) return false;  // SR only enlarges (or keeps the size)
+  if (srOnce_ && !onceRefused_ && stage12State_ == 2 &&
+      ((stage12_.srReady() && !stage12_.srIsVulkan()) || (stage12_.fgReady() && !stage12_.fgIsVulkan()))) {
+    onceRefused_ = true;
+    IpcHub::instance().log("D3D11Bridge: sr_once needs FG and SR on Vulkan: off");
+  }
+  const bool once = sr && srOnce_ && !onceRefused_;
   useSeq_++;
 
   for (auto& s : slots_) {
     if (s->w == w && s->h == h && s->outW == outW && s->outH == outH && s->fmt == dxgiFmt &&
-        s->samples == normSamples && s->pid == ownerPid && s->sr == sr && s->hasOutSwap) {
+        s->samples == normSamples && s->pid == ownerPid && s->sr == sr && s->once == once && s->hasOutSwap) {
       s->lastUsedSeq = useSeq_;
       s->appPid = appPid;  // the app that used it last (not part of the key: the compositor's frames share it)
       curSlot_ = s.get();
@@ -755,6 +855,7 @@ bool D3D11Bridge::ensureOutputSize(vr::IVRDriverDirectModeComponent* real, uint3
   s->appPid = appPid;
   s->id = ++slotIdSeq_;
   s->sr = sr;
+  s->once = once;
   s->lastUsedSeq = useSeq_;
 
   DXGI_FORMAT tless = typelessFor((DXGI_FORMAT)dxgiFmt);
@@ -816,7 +917,13 @@ bool D3D11Bridge::ensureOutputSize(vr::IVRDriverDirectModeComponent* real, uint3
     td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     if (FAILED(dev_->CreateTexture2D(&td, nullptr, &s->warpTex[e]))) return false;
     if (FAILED(dev_->CreateUnorderedAccessView(s->warpTex[e].Get(), &ud, &s->warpUav[e]))) return false;
-    if (sr) {  // fg + sr: FG output at the ring's size, read by SR (only D3D12 touches it)
+    if (once) {
+      td.Width = outW;
+      td.Height = outH;
+      td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+      for (int p = 0; p < SizeSlot::kRings; p++)
+        if (!createShared(td, s->realTex[e][p], s->realNt[e][p])) return false;
+    } else if (sr) {  // fg + sr: FG output at the ring's size, read by SR (only D3D12 touches it)
       td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
       if (!createShared(td, s->midTex[e], s->midNt[e])) return false;
     }
@@ -916,6 +1023,7 @@ vr::SharedTextureHandle_t D3D11Bridge::prepareOwnSync() {
 bool D3D11Bridge::ingestEyePair(vr::SharedTextureHandle_t leftHandle, vr::SharedTextureHandle_t rightHandle, uint32_t flags,
                                 vr::SharedTextureHandle_t syncTex) {
   if (!ready_ || !curSlot_ || !curSlot_->hasOutSwap) return false;
+  curSlot_->realOk[curSlot_->parity] = false;
   const double cpu0 = qpcMs();
   profBegin();
   OpenedTex* syncObj = syncTex ? getOrOpen(syncTex, 0) : nullptr;
@@ -1048,6 +1156,10 @@ bool D3D11Bridge::blendRingToOutput(vr::IVRDriverDirectModeComponent* real, vr::
     stage12_.startFg(fgCap_, fgRule_, fgBackend_);
     if (upscaled && !stage12_.srStarted() && !srDir_.empty()) stage12_.startSr(srDir_);
     if (!stage12_.fgReady() || (upscaled && !stage12_.srReady())) return false;
+    if (curSlot_->once) {
+      if (!curSlot_->realOk[curSlot_->parity ^ 1]) return false;  // the previous frame went out without SR
+      stage12_.setOncePrev(warp_.prevUv, warp_.on);
+    }
   }
 
   // fg (2026-12-03): the previous frame is rotated to the current frame's pose in place before generation, so the
@@ -1100,8 +1212,10 @@ bool D3D11Bridge::upscaleRingToOutput(vr::IVRDriverDirectModeComponent* real, vr
   if (!ready_ || !curSlot_ || !curSlot_->hasOutSwap || !real) return false;
   lastWasSr_ = false;
   SizeSlot* s = curSlot_;
-  bool ranD12 = false;
-  if (ensureD3D12Target() && s->t12) {  // any scale (Disp), or 2x then resampled down
+  bool& realOk = s->realOk[s->parity];  // sr_once: SR ran for this frame already, with the generated one
+  bool ranD12 = realOk;
+  lastWasSr_ = realOk;
+  if (!ranD12 && ensureD3D12Target() && s->t12) {  // any scale (Disp), or 2x then resampled down
     if (!stage12_.srStarted() && !srDir_.empty()) stage12_.startSr(srDir_);
     if (stage12_.srReady()) {
       stage12_.setSrMotion(srMotion_.m, srMotion_.reset, srMotion_.jx, srMotion_.jy, srMotion_.rcas);
@@ -1113,6 +1227,7 @@ bool D3D11Bridge::upscaleRingToOutput(vr::IVRDriverDirectModeComponent* real, vr
           d3d12Blends_++;
           lastWasSr_ = stage12_.lastSubmittedSr();
           ranD12 = true;
+          realOk = s->once;
           if (profCur_) {
             ctx_->End(profCur_->ts[2].Get());
             profCur_->v2 = v2;
@@ -1145,12 +1260,14 @@ bool D3D11Bridge::upscaleRingToOutput(vr::IVRDriverDirectModeComponent* real, vr
     ctx_->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
   }
   const double cpu2 = qpcMs();
-  if (!copyBlendToOutput(real, outHandles)) {
+  ID3D11Texture2D* src[2];
+  for (int e = 0; e < 2; e++) src[e] = realOk ? s->realTex[e][s->parity].Get() : s->blendTex[e].Get();
+  if (!copyToOutput(real, src, outHandles)) {
     profAbort();
     return false;
   }
   if (snapshotPending_) {
-    saveSnapshotPair(s->ringTex[0][s->parity].Get(), s->blendTex[0].Get(), "sr");
+    saveSnapshotPair(s->ringTex[0][s->parity].Get(), src[0], "sr");
   }
   if (profCur_) {
     ctx_->End(profCur_->ts[3].Get());
@@ -1240,6 +1357,7 @@ void D3D11Bridge::buildHamMask(SizeSlot* s) {
   for (int e = 0; e < 2; e++) {
     s->hamSrv[e].Reset();
     s->hamTex[e].Reset();
+    s->fill[e] = SizeSlot::Fill{};
     const auto& t = ham_[e];
     if (t.size() < 3) continue;
     std::vector<uint8_t> m((size_t)mw * mh, 0);
@@ -1281,6 +1399,195 @@ void D3D11Bridge::buildHamMask(SizeSlot* s) {
     }
     IpcHub::instance().log("D3D11Bridge: hidden area mask eye %d for %ux%u: %zu triangles, %.1f%% hidden", e, s->w, s->h,
                            t.size() / 3, 100.0 * (double)hidden / ((double)mw * mh));
+    if (hidden && edgeFill_) buildFill(s, e, m, mw, mh);
+  }
+}
+
+bool D3D11Bridge::createFillResources() {
+  if (fillState_) return fillState_ == 1;
+  fillState_ = 2;
+  const std::string c = kFillCommonHLSL;
+  if (!compileComputeShader(dev_.Get(), (c + kFillStripHLSL).c_str(), "af_fill_strip.hlsl", csFillStrip_) ||
+      !compileComputeShader(dev_.Get(), (c + kFillCheckHLSL).c_str(), "af_fill_check.hlsl", csFillCheck_) ||
+      !compileComputeShader(dev_.Get(), (c + kFillHLSL).c_str(), "af_fill.hlsl", csFill_))
+    return false;
+  D3D11_BUFFER_DESC bd{sizeof(FillCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+  D3D11_SAMPLER_DESC sd{};
+  sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+  sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+  sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sd.MaxLOD = D3D11_FLOAT32_MAX;
+  if (FAILED(dev_->CreateBuffer(&bd, nullptr, &cbFill_)) || FAILED(dev_->CreateSamplerState(&sd, &sampAround_))) return false;
+  fillState_ = 1;
+  return true;
+}
+
+// What fillHidden needs for one eye of a slot, from the mesh and its mask m (mw x mh, a quarter of the size).
+void D3D11Bridge::buildFill(SizeSlot* s, int e, const std::vector<uint8_t>& m, uint32_t mw, uint32_t mh) {
+  if (!createFillResources()) return;
+  const auto& t = ham_[e];
+  const float w = (float)s->w, h = (float)s->h, cx = 0.5f * w, cy = 0.5f * h;
+  if (m[(size_t)(mh / 2) * mw + mw / 2]) return;  // the middle hidden: not a mesh of the usual kind
+  // from the middle outwards, where the first triangle starts
+  std::vector<float> edge((size_t)kFillAngles * 2);
+  for (uint32_t i = 0; i < kFillAngles; i++) {
+    const float a = (i + 0.5f) / kFillAngles * 6.2831853f, dx = cosf(a), dy = sinf(a);
+    const float rim = std::min(cx / std::max(std::fabs(dx), 1e-6f), cy / std::max(std::fabs(dy), 1e-6f));
+    float r = 1e9f;
+    for (size_t k = 0; k < t.size() / 3 * 3; k++) {
+      const auto &p = t[k], &q = t[k % 3 == 2 ? k - 2 : k + 1];
+      const float px = p.v[0] * w - cx, py = p.v[1] * h - cy, ex = (q.v[0] - p.v[0]) * w, ey = (q.v[1] - p.v[1]) * h;
+      const float den = dx * ey - dy * ex;
+      if (std::fabs(den) < 1e-9f) continue;
+      const float d = (px * ey - py * ex) / den, along = (px * dy - py * dx) / den;
+      if (d > 0.0f && along >= 0.0f && along <= 1.0f) r = std::min(r, d);
+    }
+    edge[2 * i] = r < rim ? r : 2.0f * rim;
+    edge[2 * i + 1] = std::min(r, rim);
+  }
+  std::vector<vr::HmdVector2_t> in;  // hidden for sure
+  for (uint32_t y = 0; y < mh; y++)
+    for (uint32_t x = 0; x < mw; x++) {
+      if (!m[(size_t)y * mw + x]) continue;
+      const float px = (x + 0.5f) / mw * w - cx, py = (y + 0.5f) / mh * h - cy;
+      float a = atan2f(py, px) / 6.2831853f;
+      a -= std::floor(a);
+      if (sqrtf(px * px + py * py) > edge[2 * std::min((uint32_t)(a * kFillAngles), kFillAngles - 1)] + 12.0f)
+        in.push_back(vr::HmdVector2_t{{(x + 0.5f) / mw, (y + 0.5f) / mh}});
+    }
+  if (in.size() < kFillPoints) return;
+  std::vector<vr::HmdVector2_t> pts(kFillPoints);
+  for (uint32_t i = 0; i < kFillPoints; i++) pts[i] = in[in.size() * (2 * i + 1) / (2 * kFillPoints)];
+  // the parts of the picture that are worked on: per band, from the left rim to the last hidden pixel, and from the right
+  SizeSlot::Fill f;
+  std::vector<uint32_t> tiles;
+  for (uint32_t y = 0; y < s->h; y += kFillBand) {
+    uint32_t left = 0, right = mw;
+    const uint32_t y1 = std::min(y + kFillBand, s->h);
+    // one row of the mask more on both sides, and 8 px more across: the pixels right before the edge are replaced too
+    for (uint32_t my = y / 4 ? y / 4 - 1 : 0; my < std::min((y1 + 3) / 4 + 1, mh); my++)
+      for (uint32_t x = 0; x < mw; x++) {
+        if (!m[(size_t)my * mw + x]) continue;
+        if (x < mw / 2) left = std::max(left, x + 1);
+        else right = std::min(right, x);
+      }
+    auto add = [&](uint32_t x0, uint32_t x1) {
+      x0 = x0 / kFillTile * kFillTile, x1 = std::min((x1 + kFillTile - 1) / kFillTile * kFillTile, s->w);
+      if (x1 <= x0) return;
+      f.boxes.push_back(D3D11_BOX{x0, y, 0, x1, y1, 1});
+      for (uint32_t ty = y; ty < y1; ty += kFillTile)
+        for (uint32_t tx = x0; tx < x1; tx += kFillTile) tiles.push_back(tx), tiles.push_back(ty);
+    };
+    const uint32_t xl = left ? left * 4 + 8 : 0, xr = right < mw ? right * 4 - 8 : s->w;
+    if (xl + kFillTile * 2 >= xr) add(0, s->w);
+    else add(0, xl), add(xr, s->w);
+  }
+  f.tiles = (uint32_t)(tiles.size() / 2);
+
+  auto structured = [&](const void* data, uint32_t stride, uint32_t n, UINT bind, ComPtr<ID3D11Buffer>& b) {
+    D3D11_BUFFER_DESC bd{stride * n, D3D11_USAGE_DEFAULT, bind, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, stride};
+    D3D11_SUBRESOURCE_DATA sd{data, 0, 0};
+    return SUCCEEDED(dev_->CreateBuffer(&bd, &sd, &b));
+  };
+  ComPtr<ID3D11Buffer> ptB, tileB;
+  const float zero[4] = {};
+  D3D11_TEXTURE2D_DESC td{kFillAngles, 1, 1, 1, DXGI_FORMAT_R32G32_FLOAT, {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+  D3D11_SUBRESOURCE_DATA sd{edge.data(), kFillAngles * 8, 0};
+  ComPtr<ID3D11Texture2D> edgeT, strip;
+  D3D11_BUFFER_DESC rb{16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+  f.ok = structured(pts.data(), 8, kFillPoints, D3D11_BIND_SHADER_RESOURCE, ptB) &&
+         structured(tiles.data(), 8, f.tiles, D3D11_BIND_SHADER_RESOURCE, tileB) &&
+         structured(zero, 16, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, f.state) &&
+         SUCCEEDED(dev_->CreateShaderResourceView(ptB.Get(), nullptr, &f.ptSrv)) &&
+         SUCCEEDED(dev_->CreateShaderResourceView(tileB.Get(), nullptr, &f.tileSrv)) &&
+         SUCCEEDED(dev_->CreateShaderResourceView(f.state.Get(), nullptr, &f.stateSrv)) &&
+         SUCCEEDED(dev_->CreateUnorderedAccessView(f.state.Get(), nullptr, &f.stateUav)) &&
+         SUCCEEDED(dev_->CreateBuffer(&rb, nullptr, &f.readback)) && SUCCEEDED(dev_->CreateTexture2D(&td, &sd, &edgeT)) &&
+         SUCCEEDED(dev_->CreateShaderResourceView(edgeT.Get(), nullptr, &f.edgeSrv));
+  td.MipLevels = kFillMips;
+  td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+  f.ok = f.ok && SUCCEEDED(dev_->CreateTexture2D(&td, nullptr, &strip)) &&
+         SUCCEEDED(dev_->CreateShaderResourceView(strip.Get(), nullptr, &f.stripSrv));
+  for (uint32_t l = 0; l < kFillMips && f.ok; l++) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = td.Format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ud.Texture2D.MipSlice = l;
+    f.ok = SUCCEEDED(dev_->CreateUnorderedAccessView(strip.Get(), &ud, &f.stripUav[l]));
+  }
+  if (!f.ok) IpcHub::instance().log("edge fill eye %d: no resources, off", e);
+  s->fill[e] = std::move(f);
+}
+
+void D3D11Bridge::fillHidden() {
+  if (!edgeFill_ || !ready_ || !curSlot_ || ham_[0].empty()) return;
+  SizeSlot* s = curSlot_;
+  if (s->hamBuilt != hamSeq_) buildHamMask(s);
+  if (!s->fill[0].ok && !s->fill[1].ok) return;
+  const FillCB cb{(float)s->w, (float)s->h, (float)kFillAngles, (float)kFillPoints};
+  ctx_->UpdateSubresource(cbFill_.Get(), 0, nullptr, &cb, 0, 0);
+  ID3D11Buffer* cbs[1] = {cbFill_.Get()};
+  ctx_->CSSetConstantBuffers(0, 1, cbs);
+  ID3D11SamplerState* ss[2] = {sampLinear_.Get(), sampAround_.Get()};
+  ctx_->CSSetSamplers(0, 2, ss);
+  // step by step for both eyes: each step waits for the one before it, the eyes do not wait for each other
+  for (int step = 0; step < 3; step++) {
+    ctx_->CSSetShader(step == 0 ? csFillStrip_.Get() : step == 1 ? csFillCheck_.Get() : csFill_.Get(), nullptr, 0);
+    for (int e = 0; e < 2; e++) {
+      SizeSlot::Fill& f = s->fill[e];
+      if (!f.ok) continue;
+      ID3D11ShaderResourceView* in[6] = {s->ringSrv[e][s->parity].Get()};
+      ID3D11UnorderedAccessView* out[kFillMips] = {};
+      UINT groups = 1;
+      if (step == 0) {
+        in[1] = f.edgeSrv.Get();
+        for (uint32_t l = 0; l < kFillMips; l++) out[l] = f.stripUav[l].Get();
+        groups = kFillAngles / 64;
+      } else if (step == 1) {
+        in[1] = f.stripSrv.Get(), in[2] = f.ptSrv.Get();
+        out[0] = f.stateUav.Get();
+      } else {  // by way of the warp's texture: the ring's are shared with D3D12 / Vulkan and keep their read-only binding
+        in[1] = f.edgeSrv.Get(), in[2] = f.stripSrv.Get(), in[3] = s->hamSrv[e].Get(), in[4] = f.tileSrv.Get(), in[5] = f.stateSrv.Get();
+        out[0] = s->warpUav[e].Get();
+        groups = f.tiles;
+      }
+      ctx_->CSSetUnorderedAccessViews(0, kFillMips, out, nullptr);
+      ctx_->CSSetShaderResources(0, 6, in);
+      ctx_->Dispatch(groups, 1, 1);
+      ID3D11ShaderResourceView* noSrv[6] = {};
+      ID3D11UnorderedAccessView* noUav[kFillMips] = {};
+      ctx_->CSSetShaderResources(0, 6, noSrv);
+      ctx_->CSSetUnorderedAccessViews(0, kFillMips, noUav, nullptr);
+    }
+  }
+  for (int e = 0; e < 2; e++) {
+    SizeSlot::Fill& f = s->fill[e];
+    if (!f.ok) continue;
+    for (const D3D11_BOX& b : f.boxes)
+      ctx_->CopySubresourceRegion(s->ringTex[e][s->parity].Get(), 0, b.left, b.top, 0, s->warpTex[e].Get(), 0, &b);
+
+    // once a second: has the check changed its mind?
+    const double now = qpcMs();
+    if (f.reading) {
+      D3D11_MAPPED_SUBRESOURCE mp{};
+      if (ctx_->Map(f.readback.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp) == S_OK) {
+        float v[4];
+        memcpy(v, mp.pData, sizeof v);
+        ctx_->Unmap(f.readback.Get(), 0);
+        f.reading = false;
+        const int on = v[0] > 0.5f;
+        if (on != f.shown && fillLogs_++ < 100)
+          IpcHub::instance().log("edge fill eye %d %ux%u: %s (%.0f%% of the hidden area is black, brightness %.3f there, %.3f at the edge)",
+                                 e, s->w, s->h, on ? "on" : "OFF", 100.0f * v[1], v[2], v[3]);
+        f.shown = on;
+      }
+    } else if (now - f.readMs > 1000.0) {
+      f.readMs = now;
+      f.reading = true;
+      ctx_->CopyResource(f.readback.Get(), f.state.Get());
+    }
   }
 }
 
@@ -1293,7 +1600,7 @@ void D3D11Bridge::runWarp(const Warp& w, ID3D11ShaderResourceView* const src[2],
   ID3D11SamplerState* ss[1] = {sampLinear_.Get()};
   ctx_->CSSetSamplers(0, 1, ss);
   for (int e = 0; e < 2; e++) {
-    WarpCB cb{curSlot_->w, curSlot_->h, curSlot_->hamSrv[e] ? 1u : 0u, 0, {}, {}};
+    WarpCB cb{curSlot_->w, curSlot_->h, curSlot_->hamSrv[e] ? 1u : 0u, curSlot_->once ? 1u : 0u, {}, {}};
     for (int i = 0; i < 4; i++) cb.proj[i] = w.proj[e][i];
     for (int r = 0; r < 3; r++)
       for (int c = 0; c < 3; c++) cb.a[r][c] = w.rot[e][r * 3 + c];
@@ -1349,13 +1656,14 @@ bool D3D11Bridge::ensureD3D12Target() {
       return false;
     }
     const bool upscaled = s->sr;
-    if (upscaled && (!s->midNt[0] || !s->midNt[1])) {
+    const bool made = s->once ? s->realNt[0][0] && s->realNt[0][1] && s->realNt[1][0] && s->realNt[1][1] : s->midNt[0] && s->midNt[1];
+    if (upscaled && !made) {
       s->t12Failed = true;
       return false;
     }
     HANDLE ring2[2][2] = {{s->ringNt[0][0], s->ringNt[0][1]}, {s->ringNt[1][0], s->ringNt[1][1]}};
     s->t12 = stage12_.open(ring2, s->blendNt, s->w, s->h, s->outW, s->outH, unormViewFor((DXGI_FORMAT)s->fmt),
-                           upscaled ? s->midNt : nullptr, upscaled ? 1 : 0);
+                           upscaled && !s->once ? s->midNt : nullptr, upscaled ? 1 : 0, s->once ? s->realNt : nullptr);
     if (!s->t12) {
       s->t12Failed = true;
       return false;
@@ -1384,7 +1692,8 @@ bool D3D11Bridge::blendOnD3D12() {
   const bool queued = gen_ == Gen::Fg ? stage12_.interpolate(*s->t12, s->parity, alpha_, v1, v2) : stage12_.blend(*s->t12, v1, v2);
   if (!queued) return false;
   // fg+sr generated frame was placed at frame n's pose; subsequent copyRingToOutput on real frame n uses identity
-  if (gen_ == Gen::Fg && upscaled)
+  if (s->once) s->realOk[s->parity] = true;  // SR ran on the real frame, and will not again
+  else if (gen_ == Gen::Fg && upscaled)
     srMotion_ = SrMotion{false, {{1, 0, 0, 0, 1, 0, 0, 0, 1}, {1, 0, 0, 0, 1, 0, 0, 0, 1}}, srMotion_.jx, srMotion_.jy, srMotion_.rcas};
   return SUCCEEDED(ctx4_->Wait(stage12_.fence11(), v2));
 }

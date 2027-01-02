@@ -43,8 +43,12 @@ These apply on the first start. Settings from an earlier version are kept.
 | Item | Default |
 |---|---|
 | Frame Generation | On (2x) |
+| FG Policy | `balanced` (on below 75% of the refresh rate; `aggressive`: 90%) |
 | Upscaling | On, Render Scale 100% |
 | RCAS Sharpness | 15% |
+| Lightweight upscaling | On |
+
+"Lightweight upscaling" takes load off the GPU while Frame Generation and Upscaling are both on. Turn it off if something looks wrong.
 
 At a Render Scale of 100%, Upscaling mainly works as anti-aliasing. Lower Render Scale to take load off the GPU.
 

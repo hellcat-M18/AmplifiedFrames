@@ -54,7 +54,7 @@ target_link_libraries(af_engine PUBLIC d3d12 dxgi)
 # built by sr/vulkan (cmake -S sr/vulkan -B build/vkw) and copied next to the dll as kern_vk_spv/ ----
 find_package(Vulkan REQUIRED)
 set(AF_VK_SPV ${CMAKE_CURRENT_SOURCE_DIR}/build/vkw/spv CACHE PATH "SPIR-V of sr/vulkan (f16/, f32/)")
-set(AF_FG_VK_SPV ${CMAKE_CURRENT_SOURCE_DIR}/build/fgvk/spv CACHE PATH "SPIR-V of fg/vulkan (26 SPIRE compute shaders)")
+set(AF_FG_VK_SPV ${CMAKE_CURRENT_SOURCE_DIR}/build/fgvk/spv CACHE PATH "SPIR-V of fg/vulkan (SPIRE compute shaders)")
 add_library(af_vk_sr STATIC driver/af_vk_sr.cpp)
 target_include_directories(af_vk_sr PUBLIC driver PRIVATE sr/vulkan fg/vulkan engine/core)
 target_link_libraries(af_vk_sr PUBLIC Vulkan::Vulkan d3d11 dxgi af_engine)

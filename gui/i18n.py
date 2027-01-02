@@ -74,6 +74,7 @@ JA = {
     "Runtime Behavior": "動作",
     "FG Policy": "フレーム生成の方針",
     "Show Performance HUD in VR": "パフォーマンスオーバーレイを表示する",
+    "Lightweight upscaling": "軽量なアップスケーリング",
     "GPU Compatibility": "GPU の対応状況",
     "Check Again": "再チェック",
     "SR Compute Path (restart SteamVR to apply)": "アップスケールの計算方法（SteamVR の再起動で反映）",

@@ -57,6 +57,9 @@ UAV_FMT = {
     ("kTemporalGateHLSL", 10): "rg32f",
 }
 
+# more kernels from the same text: name -> (shader, define)
+VARIANTS = {"NativeCompositeOnce": ("kNativeCompositeHLSL", "SR_ONCE")}
+
 VK_COMMON_HEADER = """\
 struct CB_t { uint4 c0; uint4 c1; uint4 c2; uint4 c3; };
 [[vk::push_constant]] CB_t _cb;
@@ -122,10 +125,10 @@ def main():
     shaders = list(re.finditer(r'static const char\* (k\w+HLSL)\s*=\s*R"\((.*?)\)";', txt, re.S))
     assert len(shaders) == 27, f"expected 27 shaders, got {len(shaders)}"
 
-    for m in shaders:
-        kname, body = m.group(1), m.group(2)
-        sname = short_name(kname)
-        src = VK_COMMON_HEADER + "\n" + convert_body(kname, body) + "\n"
+    bodies = {m.group(1): m.group(2) for m in shaders}
+    jobs = [(short_name(k), k, "") for k in bodies] + [(n, k, f"#define {d}\n") for n, (k, d) in VARIANTS.items()]
+    for sname, kname, define in jobs:
+        src = define + VK_COMMON_HEADER + "\n" + convert_body(kname, bodies[kname]) + "\n"
         hf = hlsl_dir / f"{sname}.hlsl"
         sf = out_dir / f"{sname}.spv"
         hf.write_text(src, encoding="utf-8")
@@ -140,7 +143,7 @@ def main():
             sys.exit(1)
         if r.stderr.strip():
             print(f"WARN {sname}: {r.stderr.strip()}")
-    print(f"OK: compiled {len(shaders)} SPIR-V shaders -> {out_dir}")
+    print(f"OK: compiled {len(jobs)} SPIR-V shaders -> {out_dir}")
 
 
 if __name__ == "__main__":

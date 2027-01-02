@@ -1488,11 +1488,51 @@ Texture2DArray<float>   gMaskD : register(t16);
 RWTexture2D<unorm float4> gOut0 : register(u10);
 RWTexture2D<unorm float4> gOut1 : register(u11);
 
+#ifdef SR_ONCE
+// SR once per app frame (2027-01-03; Vulkan only, NativeCompositeOnce.spv): gPrev / gCur are the two upscaled real frames.
+// The previous one still has its own pose: c2, c3 = this eye's homography, uv in the current pose -> uv in it (h22 = 1).
+// c1.w: bit 0 = the previous frame was turned (af_d3d11_bridge.cpp kWarpHLSL), rest = the eye. The frames FG saw (gTurned,
+// the turned previous one) say in their alpha where the turn found nothing to take and used the current frame: so do we.
+Texture2D<float4>       gTurned0 : register(t17);
+Texture2D<float4>       gTurned1 : register(t18);
+float3 cubic(Texture2D<float4> t, float2 uv) {  // Catmull-Rom without its four corners (under 1 % of the weight), 5 taps
+  float2 sz;
+  t.GetDimensions(sz.x, sz.y);
+  float2 p = uv * sz, c = floor(p - 0.5f) + 0.5f, f = p - c;
+  float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f)), w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+  float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f)), w3 = f * f * (-0.5f + 0.5f * f);
+  float2 w12 = w1 + w2, p0 = (c - 1.0f) / sz, p3 = (c + 2.0f) / sz, p12 = (c + w2 / w12) / sz;
+  float a = w12.x * w12.y, b0 = w12.x * w0.y, b1 = w12.x * w3.y, b2 = w0.x * w12.y, b3 = w3.x * w12.y;
+  float3 s = t.SampleLevel(gSampLin, p12, 0).rgb * a;
+  s += t.SampleLevel(gSampLin, float2(p12.x, p0.y), 0).rgb * b0;
+  s += t.SampleLevel(gSampLin, float2(p12.x, p3.y), 0).rgb * b1;
+  s += t.SampleLevel(gSampLin, float2(p0.x, p12.y), 0).rgb * b2;
+  s += t.SampleLevel(gSampLin, float2(p3.x, p12.y), 0).rgb * b3;
+  return saturate(s / (a + b0 + b1 + b2 + b3));
+}
+float3 previous(Texture2D<float4> prev, Texture2D<float4> cur, Texture2D<float4> turned, float2 uv) {
+  uv = saturate(uv);
+  if ((c1.w & 1u) != 0 && turned.SampleLevel(gSampLin, uv, 0).a < 0.999f) return cubic(cur, uv);
+  float4 h0 = asfloat(c2), h1 = asfloat(c3);
+  float3 p = float3(h0.x * uv.x + h0.y * uv.y + h0.z, h0.w * uv.x + h1.x * uv.y + h1.y, h1.z * uv.x + h1.w * uv.y + 1.0f);
+  return cubic(prev, p.xy / p.z);
+}
+#define PREV(e, uv) previous(gPrev##e, gCur##e, gTurned##e, uv)
+#define CUR(e, uv) cubic(gCur##e, uv)
+#define CUR_HERE(e) gCur##e[g.xy].rgb  // the output's size, so this pixel: no filter needed
+#define EYE(z) ((z) + (c1.w >> 1))
+#else
+#define PREV(e, uv) gPrev##e.SampleLevel(gSampLin, uv, 0).rgb
+#define CUR(e, uv) gCur##e.SampleLevel(gSampLin, uv, 0).rgb
+#define CUR_HERE(e) CUR(e, uv)
+#define EYE(z) (z)
+#endif
+
 [numthreads(8, 8, 1)]
 void main(uint3 g : SV_DispatchThreadID) {
   uint W = c0.x, H = c0.y, OW = c0.z, OH = c0.w;
   if (g.x >= OW || g.y >= OH) return;
-  uint eye = g.z;
+  uint eye = EYE(g.z);
   float rule = asfloat(c1.x);
   float alpha = asfloat(c1.y);
   float maskBias = asfloat(c1.z);
@@ -1537,18 +1577,18 @@ void main(uint3 g : SV_DispatchThreadID) {
 
   float16_t3 a, b, pa = 0.0h, pb = 0.0h;
   if (eye == 0) {
-    a = float16_t3(gPrev0.SampleLevel(gSampLin, uv0, 0).rgb);
-    b = float16_t3(gCur0.SampleLevel(gSampLin, uv1, 0).rgb);
+    a = float16_t3(PREV(0, uv0));
+    b = float16_t3(CUR(0, uv1));
     if (rule > 0.0f) {
-      pa = float16_t3(gPrev0.SampleLevel(gSampLin, uv, 0).rgb);
-      pb = float16_t3(gCur0.SampleLevel(gSampLin, uv, 0).rgb);
+      pa = float16_t3(PREV(0, uv));
+      pb = float16_t3(CUR_HERE(0));
     }
   } else {
-    a = float16_t3(gPrev1.SampleLevel(gSampLin, uv0, 0).rgb);
-    b = float16_t3(gCur1.SampleLevel(gSampLin, uv1, 0).rgb);
+    a = float16_t3(PREV(1, uv0));
+    b = float16_t3(CUR(1, uv1));
     if (rule > 0.0f) {
-      pa = float16_t3(gPrev1.SampleLevel(gSampLin, uv, 0).rgb);
-      pb = float16_t3(gCur1.SampleLevel(gSampLin, uv, 0).rgb);
+      pa = float16_t3(PREV(1, uv));
+      pb = float16_t3(CUR_HERE(1));
     }
   }
 

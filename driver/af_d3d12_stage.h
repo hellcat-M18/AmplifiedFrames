@@ -55,7 +55,8 @@ class D3D12Stage {
     // upscales it into out. Null when out has the ring's size.
     ComPtr<ID3D12Resource> mid[2];
     // sr + downscale (2026-12-06): out is smaller than 2w x 2h (the HMD's recommended size), so SR writes into these
-    // 2w x 2h textures (not shared) and a linear-light antialiased resample (kDown12) writes out. Null otherwise.
+    // 2w x 2h textures (not shared) and a linear-light antialiased resample (kDown12) writes out. Made by
+    // ensureSr2 at the first frame of a D3D12 SR engine; null otherwise.
     ComPtr<ID3D12Resource> sr2[2];
     // per eye: [ring0 SRV, ring1 SRV, out UAV]; then [6] sr2[0] SRV, [7] sr2[1] SRV, [8] sr2[1] SRV again (the SRV
     // table has 2 entries); [9 + 2p + e] the UNet engine's hist[p][e] (_SRGB view for 8-bit sRGB), [13] = [12] again
@@ -64,7 +65,13 @@ class D3D12Stage {
     // 2026-12-19: the bridge's NT handles (duplicated, closed with the target) for the Vulkan kern SR, which imports
     // them when it first runs on this target (srSet / srGen as for the D3D12 engines)
     HANDLE ringNt[2][2] = {}, midNt[2] = {}, outNt[2] = {};
+    // SR once per app frame (2027-01-03): the upscaled real frames (outW x outH) by ring parity, instead of mid. Vulkan only.
+    HANDLE realNt[2][2] = {};
+    bool once() const { return realNt[0][0] != nullptr; }
     ~Target() {
+      for (auto& r : realNt)
+        for (HANDLE h : r)
+          if (h) CloseHandle(h);
       for (auto& r : ringNt)
         for (HANDLE h : r)
           if (h) CloseHandle(h);
@@ -87,7 +94,8 @@ class D3D12Stage {
     return open(ring, out, w, h, w, h, viewFmt);
   }
   std::shared_ptr<Target> open(HANDLE ring[2][2], HANDLE out[2], uint32_t w, uint32_t h, uint32_t outW, uint32_t outH,
-                               DXGI_FORMAT viewFmt, HANDLE mid[2] = nullptr, int sr = -1);  // sr -1: out != in
+                               DXGI_FORMAT viewFmt, HANDLE mid[2] = nullptr, int sr = -1,  // sr -1: out != in
+                               HANDLE (*real)[2] = nullptr);
 
   ID3D11Fence* fence11() const { return fence11_.Get(); }
   uint64_t nextValue() { return ++fenceValue_; }
@@ -118,6 +126,9 @@ class D3D12Stage {
    *  is not ready or failed. With t.mid (fg + sr) the frame is generated into mid[e] and then upscaled into out[e]
    *  (both engines must be ready). */
   bool interpolate(Target& t, int parity, float alpha, uint64_t waitValue, uint64_t signalValue);
+  /** SR once (targets with realNt): for the next interpolate. prevUv[e]: uv in the current pose -> uv in the previous real
+   *  frame as it was drawn (row-major, h22 = 1); turned: the ring's previous frame was turned to the current pose. */
+  void setOncePrev(const float prevUv[2][8], bool turned);
 
   /** Starts loading the SR engine from an exported model directory on a worker thread (reloads on srDir change). */
   void startSr(const std::string& srDir);
@@ -175,6 +186,7 @@ class D3D12Stage {
   VkSr* ensureVk();
   void dropFgLocked();
   bool interpolateVk(Target& t, int parity, float alpha, uint64_t waitValue, uint64_t signalValue, bool thenSr);
+  bool ensureSr2(Target& t);
   /** Records the sr2 -> out resample (t.sr2 set) on the queue, after what is queued. */
   bool submitDown(Target& t, uint64_t signalValue, int histParity = 0);
   /** Queues a list holding only timestamp q of srTsHeap_ (resolve: also resolves q-1, q into srTsRb_). */
@@ -261,6 +273,8 @@ class D3D12Stage {
   float srM_[2][9] = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, {1, 0, 0, 0, 1, 0, 0, 0, 1}};
   bool srReset_ = true;
   float srJx_ = 0.0f, srJy_ = 0.0f, srRcas_ = 0.0f;
+  float oncePrevUv_[2][8] = {{1, 0, 0, 0, 1, 0, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0}};
+  bool onceTurned_ = false;
 };
 
 }  // namespace af

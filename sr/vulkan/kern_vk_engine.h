@@ -892,7 +892,9 @@ struct Engine {
     else in = c->buffer(16, false);
     if (!s->noLoad && !s->m.mfsrK) img = c->buffer((VkDeviceSize)W * H * 8, false);
     else img = c->buffer(16, false);
-    dif = c->buffer((VkDeviceSize)W * H * 2, false);
+    // dif and the history belong to the TAA models: the shaders touch them only with taa (2027-01-02: 16 bytes without)
+    const bool taa = s->m.taa != 0;
+    dif = c->buffer(taa ? (VkDeviceSize)W * H * 2 : 16, false);
     VkDeviceSize xs = (VkDeviceSize)pw * (qh + 2) * s->m.f4 * 2;
     for (auto& x : X) x = c->buffer(xs, false);
     for (auto& x : XQ) x = c->buffer(s->botMode == 2 ? xs / 2 : 16, false);  // int8 features
@@ -906,8 +908,7 @@ struct Engine {
       lum = makeArrayImage(c, W, H, (uint32_t)K + 1, VK_FORMAT_R16_UNORM);
     }
     for (int k = 0; k < 5; k++) for (int i = 0; i < 9; i++) Hc[k][i] = Hp[k][i] = (i % 4 == 0) ? 1.0 : 0.0;
-    for (auto& x : hist) x = c->buffer((VkDeviceSize)OW * OH * 4, false);
-    histWarp = c->buffer((VkDeviceSize)OW * OH * 4, false);
+    for (auto* x : {&hist[0], &hist[1], &histWarp}) *x = c->buffer(taa ? (VkDeviceSize)OW * OH * 4 : 16, false);
     if (!s->directOut) out = c->buffer((VkDeviceSize)OW * OH * (s->out8 ? 4 : 8), false);
     else out = c->buffer(16, false);
     VkCommandBuffer cb = c->begin();  // zero borders (and everything else)
@@ -958,14 +959,16 @@ struct Engine {
     }
   }
 
-  void setDirectIo(VkImageView in0, VkImageView in1, VkImageView outV, VkImageView midV = VK_NULL_HANDLE) {
+  /** out1: where in1 goes (default: outV, as in0 and midV) */
+  void setDirectIo(VkImageView in0, VkImageView in1, VkImageView outV, VkImageView midV = VK_NULL_HANDLE,
+                   VkImageView out1 = VK_NULL_HANDLE) {
     VkImageView ins[3] = {in0 ? in0 : s->dummyImg.view, in1 ? in1 : s->dummyImg.view,
                           midV ? midV : s->dummyImg.view};
     VkImageView ov = outV ? outV : s->dummyImg.view;
     for (int rp = 0; rp < 3; rp++) for (int xp = 0; xp < 2; xp++) for (int hp = 0; hp < 2; hp++) {
       VkDescriptorImageInfo ii[2] = {
           {VK_NULL_HANDLE, ins[rp], VK_IMAGE_LAYOUT_GENERAL},
-          {VK_NULL_HANDLE, ov, VK_IMAGE_LAYOUT_GENERAL},
+          {VK_NULL_HANDLE, out1 && rp == 1 ? out1 : ov, VK_IMAGE_LAYOUT_GENERAL},
       };
       VkWriteDescriptorSet wr[2] = {
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set[rp][xp][hp], 16, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[0], nullptr, nullptr},

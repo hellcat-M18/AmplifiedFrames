@@ -11,6 +11,8 @@
 //   kern_vk bench <model.kvk> <spv dir> W H OW OH [frames 300] [eyes 2]
 //       (MFSR models: a slow pan + Halton jitter every frame, all K past frames in use after the warm-up)
 //       (GPU timestamps per pass, median over frames; each eye is its own engine with its own history)
+//       (noise input read from a buffer: with input AA the load pass shows about 5x its time in the driver. Use interop
+//       with a real picture and KVK_INTEROP_PASS=1 for the driver's times)
 //   kern_vk caps   (the device's cooperative matrix shapes)
 //   kern_vk interop <model.kvk> <spv dir> W H OW OH <in1.bin|-> <ref1.bin|-> [<in2.bin|-> <ref2.bin|-> [frames 300 [eyes 2]]]
 //       ("-": no comparison, timing only)

@@ -28,6 +28,11 @@ _TIME = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\.(\d{3})\]")
 _PERIODIC = re.compile(r"\] (DIAG |FGLAT |SRIO |GetFrameTiming|D3D12Stage: Vulkan|TIMELINE)")
 
 
+# Written once, at the start: which way the models run. Always in the text, however long the log is
+_KEY = re.compile(r"\] (VkSr: (SR path|queue family|this model was not verified)|D3D11Bridge initialized|SteamVR resolution)")
+_SR_PATH = re.compile(r"\] VkSr: SR path (.+)")
+
+
 # ---------------------------------------------------------------------------
 # Private strings
 # ---------------------------------------------------------------------------
@@ -132,6 +137,25 @@ def _gpus() -> list[str]:
     return out
 
 
+def _msaa_text(value) -> str:
+    """VRChat's own number: 1 = Disabled (its log says "x1"), else the samples; no entry while never changed."""
+    if value is None:
+        return "no entry (VRChat's default is x4)"
+    return {1: "off", 2: "x2", 4: "x4", 8: "x8"}.get(value, f"value {value}")
+
+
+def vrchat_msaa() -> str:
+    """VRChat's Multisample Antialiasing now. The driver cannot see it: the eye textures it gets are resolved."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\VRChat\VRChat") as k:
+            try:
+                return _msaa_text(winreg.QueryValueEx(k, "VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722")[0])
+            except FileNotFoundError:
+                return _msaa_text(None)
+    except OSError:
+        return "VRChat settings not found"
+
+
 def _ram_gb() -> float:
     class MemoryStatus(ctypes.Structure):
         _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [(f"v{i}", ctypes.c_uint64) for i in range(7)]
@@ -181,6 +205,7 @@ def collect_environment(app_version: str, driver_dir: Path, driver_state: str, o
         ("HMD", hmd),
         ("SteamVR", steamvr),
         ("Virtual Desktop", _file_version(vd_dir.parent / "VirtualDesktop.Streamer.exe")),
+        ("VRChat MSAA", vrchat_msaa()),
         ("Other SteamVR drivers", ", ".join(others) or "none"),
     ]
     return [(k, v or "unknown") for k, v in rows]
@@ -254,21 +279,27 @@ def collect_logs(log_dir: Path, minutes: int) -> list[LogPart]:
         if first == len(lines):
             continue
         head = [ln for ln in lines[:min(first, 400)] if not _PERIODIC.search(ln)][:HEAD_LINES]
+        head += [ln for ln in lines[:first] if _KEY.search(ln) and ln not in head][-12:]
         parts.append(LogPart(p.name, head, lines[first:], times[first], known[-1]))
     return parts[::-1]
 
 
 def _fit(lines: list[str], budget: int) -> list[str]:
-    """Lines within budget characters: events first (the newest if even they are too long), then the periodic lines, evenly
-    thinned over the whole time."""
+    """Lines within budget characters: the _KEY lines and the first ones (a quarter at most), then events (the newest if
+    even they are too long), then the periodic lines, evenly thinned over the whole time."""
     size = [len(ln) + 1 for ln in lines]
     if sum(size) <= budget:
         return lines
     keep = [False] * len(lines)
     periodic = [bool(_PERIODIC.search(ln)) for ln in lines]
     left = budget
+    first = [i for i in range(min(len(lines), 400)) if not periodic[i]][:HEAD_LINES]
+    for i in [i for i, ln in enumerate(lines) if _KEY.search(ln)][-12:] + first:
+        if not keep[i] and size[i] <= left - budget * 3 // 4:
+            keep[i] = True
+            left -= size[i]
     for i in range(len(lines) - 1, -1, -1):
-        if not periodic[i]:
+        if not periodic[i] and not keep[i]:
             if size[i] > left - budget // 3:  # a third stays for the periodic lines
                 break
             keep[i] = True
@@ -309,6 +340,9 @@ def build_report(problem: str, condition: str, frequency: str, minutes: int, env
         p.head, p.lines = mask("\n".join(p.head)).split("\n"), mask("\n".join(p.lines)).split("\n")
     cfg_text = mask(json.dumps(cfg, indent=2, ensure_ascii=False))
     env = [(k, mask(v)) for k, v in env]
+    paths = [m.group(1).strip() for p in parts for ln in p.head + p.lines if (m := _SR_PATH.search(ln))]
+    at = next((i + 1 for i, (k, _) in enumerate(env) if k == "GPU check"), len(env))
+    env.insert(at, ("SR path in use", paths[-1] if paths else "not in the log"))
 
     zip_path = None
     if parts:
@@ -353,6 +387,7 @@ def build_report(problem: str, condition: str, frequency: str, minutes: int, env
 # ---------------------------------------------------------------------------
 def selftest(tmp: Path):
     assert _nvidia_version("32.0.16.1692") == "616.92" and nvidia_driver("AMD Radeon RX 7800 XT") == ""
+    assert [_msaa_text(v) for v in (1, 4, 3)] == ["off", "x4", "value 3"] and "default" in _msaa_text(None) and vrchat_msaa()
     home, app = "C:" + r"\Users\Taro Yamada", r"D:\games\AF"
     day = dt.datetime(2026, 1, 2, 0, 20)
 
@@ -384,10 +419,25 @@ def selftest(tmp: Path):
         for s in ("<serial>_Controller_Left", "'Knee Right'", r"<app>\driver", "event 00:15"):
             assert s in text, f"{what}: missing {s}"
         assert "event 23:49" not in text and "event 23:51" in text, f"{what}: wrong period"
+    assert "| SR path in use | not in the log |" in r.body
     assert set(files) == {"environment.txt", "config.json", "driver_vrserver_2.log", "driver_vrserver_3.log"}
     assert 40000 < len(r.body) < 65536, len(r.body)
     assert r.title == "[Bug] 画面が黒い" and len(r.url) < 2000
     long = build_report("あ" * 9000, "c", "f", 60, env, {}, tmp, tmp / "reports", home, app)
     assert len(long.body) < 65536 and len(long.title) < 80 and len(long.url) < 2000
+    # the start of a log that is wholly in the period, and the path line behind a long start, are never cut
+    for name, lead, minutes in (("whole", 3, 60), ("behind", 200, 5)):
+        d = tmp / name
+        d.mkdir()
+        start = [f"start {i} " + "y" * 150 for i in range(lead)] + ["VkSr: SR path matrix (verified)"]
+        out = [f"[00:00:00.000][vrserver] {x}" for x in start]
+        out += [f"[00:{s // 60:02d}:{s % 60:02d}.000][vrserver] STALL {n} " + "z" * 150 for s in range(1, 1200) for n in range(2)]
+        p = d / "driver_vrserver_4.log"
+        p.write_text("\n".join(out), encoding="utf-8")
+        os.utime(p, (day.timestamp(), day.timestamp()))
+        cut = build_report("p", "c", "f", minutes, env, {}, d, tmp / "reports", home, app)
+        assert len(cut.body) < 65536 and "STALL 1 " in cut.body and "[00:19:59.000]" in cut.body, name
+        for s in ("start 0 ", "] VkSr: SR path matrix (verified)", "| SR path in use | matrix (verified) |"):
+            assert s in cut.body, f"{name}: missing {s}"
     none = build_report("p", "c", "f", 30, env, {}, tmp / "nothing", tmp / "reports", home, app)
     assert none.zip_path is None and "No driver log" in none.body

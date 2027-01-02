@@ -16,6 +16,7 @@ namespace {
 struct VkSet {
   bool alive = false;
   bool hasMid = false;
+  bool hasReal = false;  // SR once per app frame
   int sh = 0;  // 0: RGBA8, 1: BGRA8 (the Shared with that BGRA spec constant)
   uint32_t w = 0, h = 0, ow = 0, oh = 0;
   // SR per-eye state (lazily created when SR is loaded)
@@ -25,7 +26,7 @@ struct VkSet {
   uint32_t fgGen = 0;
   int fgSet = -1;
   bool fgForSr = false;
-  ImportedImage ring[2][2], mid[2], out[2];
+  ImportedImage ring[2][2], mid[2], out[2], real[2][2];
 };
 
 // where a submit waits for the shared fence. The barriers that take the shared textures over start from the same stage:
@@ -118,8 +119,11 @@ struct VkSr::Impl {
     std::lock_guard<std::mutex> lk(qMtx);  // Engine::init uses c.pool + c.queue, as Shared::init does
     for (int e = 0; e < 2; e++) {
       s.es[e].init(&shK, s.w, s.h, s.ow, s.oh);
-      s.es[e].setDirectIo(s.ring[e][0].view, s.ring[e][1].view, s.out[e].view,
-                          s.hasMid ? s.mid[e].view : VK_NULL_HANDLE);
+      if (s.hasReal)
+        s.es[e].setDirectIo(s.ring[e][0].view, s.ring[e][1].view, s.real[e][0].view, VK_NULL_HANDLE, s.real[e][1].view);
+      else
+        s.es[e].setDirectIo(s.ring[e][0].view, s.ring[e][1].view, s.out[e].view,
+                            s.hasMid ? s.mid[e].view : VK_NULL_HANDLE);
     }
     s.srGen = srGen;
   }
@@ -132,10 +136,12 @@ struct VkSr::Impl {
       s.fgSet = -1;
     }
     VkImageView rv[2][2] = {{s.ring[0][0].view, s.ring[0][1].view}, {s.ring[1][0].view, s.ring[1][1].view}};
-    VkImageView ov[2] = {forSr ? s.mid[0].view : s.out[0].view, forSr ? s.mid[1].view : s.out[1].view};
-    uint32_t outW = forSr ? s.w : s.ow;
-    uint32_t outH = forSr ? s.h : s.oh;
-    s.fgSet = fg->addExternalSet(rv, ov, outW, outH);
+    const bool toMid = forSr && !s.hasReal;
+    VkImageView ov[2] = {toMid ? s.mid[0].view : s.out[0].view, toMid ? s.mid[1].view : s.out[1].view};
+    uint32_t outW = toMid ? s.w : s.ow;
+    uint32_t outH = toMid ? s.h : s.oh;
+    VkImageView re[2][2] = {{s.real[0][0].view, s.real[0][1].view}, {s.real[1][0].view, s.real[1][1].view}};
+    s.fgSet = fg->addExternalSet(rv, ov, outW, outH, forSr && s.hasReal ? re : nullptr);
     s.fgGen = fgGen;
     s.fgForSr = forSr;
   }
@@ -150,9 +156,11 @@ struct VkSr::Impl {
     s.srGen = 0;
     for (auto& r : s.ring)
       for (auto& i : r) i.destroy(c.dev);
+    for (auto& r : s.real)
+      for (auto& i : r) i.destroy(c.dev);
     for (auto& i : s.mid) i.destroy(c.dev);
     for (auto& i : s.out) i.destroy(c.dev);
-    s.hasMid = false;
+    s.hasMid = s.hasReal = false;
     s.alive = false;
   }
 };
@@ -368,7 +376,7 @@ std::string VkSr::describeFg() const {
 }
 
 int VkSr::addSet(HANDLE ring[2][2], HANDLE out[2], uint32_t w, uint32_t h, uint32_t outW, uint32_t outH,
-                 DXGI_FORMAT fmt, HANDLE mid[2]) {
+                 DXGI_FORMAT fmt, HANDLE mid[2], HANDLE (*real)[2]) {
   Impl& d = *d_;
   const int k = fmtKind(fmt);
   if (k < 0) {
@@ -385,6 +393,10 @@ int VkSr::addSet(HANDLE ring[2][2], HANDLE out[2], uint32_t w, uint32_t h, uint3
       for (int p = 0; p < 2; p++)
         s->ring[e][p] = importD3D11Texture(d.c, ring[e][p], w, h, vf,
                                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, true);
+      for (int p = 0; real && p < 2; p++) {
+        s->real[e][p] = importD3D11Texture(d.c, real[e][p], outW, outH, vf, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, true);
+        s->hasReal = true;
+      }
       if (mid && mid[0] && mid[1]) {
         // STORAGE_BIT lets Vulkan FG write mid directly; SAMPLED_BIT lets Vulkan SR read it.
         s->mid[e] = importD3D11Texture(d.c, mid[e], w, h, vf,
@@ -457,13 +469,14 @@ bool VkSr::submit(int set, int parity, uint64_t waitValue, uint64_t signalValue,
   vkCmdResetQueryPool(cb, d.qp, 8 * i, 8);
   vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d.qp, 8 * i);
   const uint32_t EXT = VK_QUEUE_FAMILY_EXTERNAL, Q = d.c.qfam;
+  auto outImg = [&](int e) { return s.hasReal ? s.real[e][inSlot].img : s.out[e].img; };
   for (int e = 0; e < 2; e++) {
     s.es[e].ringCur = inSlot;
     s.es[e].rcasBoost = rcas;
     VkImage inImg = useMid ? s.mid[e].img : s.ring[e][inSlot].img;
     imgBarrier(cb, inImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
                VK_ACCESS_SHADER_READ_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    imgBarrier(cb, s.out[e].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
+    imgBarrier(cb, outImg(e), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
                VK_ACCESS_SHADER_WRITE_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (s.es[e].s->m.mfsrK) {
       const float sx = (float)s.w / (float)s.ow;
@@ -489,7 +502,7 @@ bool VkSr::submit(int set, int parity, uint64_t waitValue, uint64_t signalValue,
     VkImage inImg = useMid ? s.mid[e].img : s.ring[e][inSlot].img;
     imgBarrier(cb, inImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, Q, EXT,
                VK_ACCESS_SHADER_READ_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    imgBarrier(cb, s.out[e].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, Q, EXT,
+    imgBarrier(cb, outImg(e), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, Q, EXT,
                VK_ACCESS_SHADER_WRITE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
   }
   vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d.qp, 8 * i + 1);
@@ -522,14 +535,15 @@ bool VkSr::submit(int set, int parity, uint64_t waitValue, uint64_t signalValue,
 }
 
 bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64_t signalValue, bool thenSr,
-                    const float m[2][9], bool reset, float jx, float jy, float rcas) {
+                    const float m[2][9], bool reset, float jx, float jy, float rcas, const Once* once) {
   Impl& d = *d_;
   if (!d.fgOn || !d.fg || set < 0 || set >= (int)d.sets.size() || !d.sets[set]) return false;
   VkSet& s = *d.sets[set];
-  if (thenSr && (!d.srOn || !s.hasMid)) {
+  if (thenSr && (!d.srOn || !(s.hasReal ? once != nullptr : s.hasMid))) {
     d.logf("VkSr: FG+SR requested without SR engine or mid textures (set %d)", set);
     return false;
   }
+  const bool srFirst = thenSr && s.hasReal, toMid = thenSr && !s.hasReal;
   d.ensureSetFg(s, thenSr);
   if (thenSr) d.ensureSetSr(s);
 
@@ -554,7 +568,11 @@ bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64
     for (int p = 0; p < 2; p++)
       imgBarrier(cb, s.ring[e][p].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
                  VK_ACCESS_SHADER_READ_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    if (thenSr)
+    for (int p = 0; srFirst && p < 2; p++)
+      imgBarrier(cb, s.real[e][p].img, p == (parity & 1) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                 EXT, Q, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                 kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    if (toMid)
       imgBarrier(cb, s.mid[e].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, EXT, Q, 0,
                  VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                  kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -562,19 +580,28 @@ bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64
                VK_ACCESS_SHADER_WRITE_BIT, kWaitStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
   }
 
-  // Record FG pass into mid (if thenSr) or out directly (FG-only).
-  const int fSlot = d.fgSlot;
-  d.fgSlot ^= 1;
-  vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d.qp, 8 * i + 2);  // FG only begin
-  d.fg->recordInto(cb, fSlot, parity, /*ingest=*/true, alpha, /*doComposite=*/true, /*pair=*/0,
-                   s.fgSet, thenSr ? s.w : s.ow, thenSr ? s.h : s.oh, /*recordTimestamps=*/false);
-  vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d.qp, 8 * i + 3);  // FG only end
+  // Record FG pass into mid (if thenSr) or out directly (FG-only, and SR once).
+  auto recordFg = [&] {
+    const int fSlot = d.fgSlot;
+    d.fgSlot ^= 1;
+    fgvk::FgVkEngine::Once o;
+    if (srFirst) {
+      memcpy(o.prevUv, once->prevUv, sizeof o.prevUv);
+      o.turned = once->turned;
+      o.w = s.ow, o.h = s.oh;
+    }
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d.qp, 8 * i + 2);  // FG only begin
+    d.fg->recordInto(cb, fSlot, parity, /*ingest=*/true, alpha, /*doComposite=*/true, /*pair=*/0,
+                     s.fgSet, thenSr ? s.w : s.ow, thenSr ? s.h : s.oh, /*recordTimestamps=*/false, srFirst ? &o : nullptr);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d.qp, 8 * i + 3);  // FG only end
+  };
+  if (!srFirst) recordFg();
 
   if (thenSr) {
     // Same-queue, same-command-buffer barrier: FG write to mid -> SR read from mid (zero cross-API fence!)
-    fgvk::FgVkEngine::memBarrier(cb);
+    if (!srFirst) fgvk::FgVkEngine::memBarrier(cb);
     for (int e = 0; e < 2; e++) {
-      s.es[e].ringCur = 2;  // mid slot
+      s.es[e].ringCur = srFirst ? (parity & 1) : 2;  // the real frame, or the mid slot
       s.es[e].rcasBoost = rcas;
       if (s.es[e].s->m.mfsrK) {
         const float sx = (float)s.w / (float)s.ow;
@@ -592,6 +619,10 @@ bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d.qp, 8 * i + 4);  // SR only begin (after FG)
     recordEyes(cb, s.es, true);
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d.qp, 8 * i + 5);  // SR only end
+    if (srFirst) {
+      fgvk::FgVkEngine::memBarrier(cb);  // SR write to real -> FG's composite reads it
+      recordFg();
+    }
   } else {
     // Fill the unused SR span queries too so a 6-slot vkGetQueryPoolResults never returns VK_NOT_READY.
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d.qp, 8 * i + 4);
@@ -602,7 +633,11 @@ bool VkSr::submitFg(int set, int parity, float alpha, uint64_t waitValue, uint64
     for (int p = 0; p < 2; p++)
       imgBarrier(cb, s.ring[e][p].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, Q, EXT,
                  VK_ACCESS_SHADER_READ_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    if (thenSr)
+    for (int p = 0; srFirst && p < 2; p++)
+      imgBarrier(cb, s.real[e][p].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, Q, EXT,
+                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    if (toMid)
       imgBarrier(cb, s.mid[e].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, Q, EXT,
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
