@@ -96,11 +96,27 @@ def _file_version(path: Path) -> str:
         return ""
 
 
+_DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+
+def _nvidia_version(driver: str) -> str:
+    d = driver.replace(".", "")[-5:]  # 32.0.15.9186 -> 591.86
+    return f"{d[:3]}.{d[3:]}"
+
+
+def nvidia_driver(name: str) -> str:
+    """The NVIDIA driver of the GPU with this name, "616.92"; "" for other makers or when it is not found."""
+    if "nvidia" not in name.lower():
+        return ""
+    keys = [rf"{_DISPLAY_CLASS}\{i:04d}" for i in range(32)]
+    found = [_nvidia_version(str(_reg(k, "DriverVersion") or "")) for k in keys if _reg(k, "DriverDesc") == name]
+    return max((v for v in found if re.fullmatch(r"\d{3}\.\d\d", v)), default="")  # an entry of an older card slot may be left
+
+
 def _gpus() -> list[str]:
-    base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
     out = []
     for i in range(32):
-        key = rf"{base}\{i:04d}"
+        key = rf"{_DISPLAY_CLASS}\{i:04d}"
         if not str(_reg(key, "MatchingDeviceId") or "").lower().startswith("pci\\"):
             continue  # virtual displays
         name, driver = _reg(key, "DriverDesc"), _reg(key, "DriverVersion")
@@ -109,8 +125,7 @@ def _gpus() -> list[str]:
         if amd:
             txt += f" (Adrenalin {amd})"
         elif "nvidia" in str(name).lower() and driver:
-            d = str(driver).replace(".", "")[-5:]  # 32.0.15.9186 -> 591.86
-            txt += f" ({d[:3]}.{d[3:]})"
+            txt += f" ({_nvidia_version(str(driver))})"
         if isinstance(mem, int) and mem > 0:
             txt += f", {mem / 2**30:.0f} GB"
         out.append(txt)
@@ -337,6 +352,7 @@ def build_report(problem: str, condition: str, frequency: str, minutes: int, env
 # Check (af_app.pyw --selftest)
 # ---------------------------------------------------------------------------
 def selftest(tmp: Path):
+    assert _nvidia_version("32.0.16.1692") == "616.92" and nvidia_driver("AMD Radeon RX 7800 XT") == ""
     home, app = "C:" + r"\Users\Taro Yamada", r"D:\games\AF"
     day = dt.datetime(2026, 1, 2, 0, 20)
 

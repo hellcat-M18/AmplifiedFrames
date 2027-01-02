@@ -37,7 +37,7 @@ import bug_report
 import i18n
 from i18n import N_, tr
 
-APP_VERSION = "0.1.0-pre7"  # the next release; shown in bug reports
+APP_VERSION = "0.1.0-pre7-1"  # the next release; shown in bug reports
 
 # ---------------------------------------------------------------------------
 # Paths & IPC constants (shared with the driver, driver/af_ipc.cpp)
@@ -202,6 +202,16 @@ def describe_gpu(g: dict, tr=english) -> str:
     if tr is english and g.get("matrix_reason") not in (None, "", state):
         matrix += f" ({g['matrix_reason']})"
     return f"{g.get('name', 'GPU')}\n{txt}\n{fg}\n{matrix}"
+
+
+# NVIDIA's Release 615 drivers get the matrix path wrong (616.92 and 617.42 did, on 3060 Ti and 4090; fine from this one on)
+NVIDIA_GOOD_DRIVER = "621.47"
+
+
+def old_nvidia_driver(gpus: list[dict]) -> str:
+    """The driver version of the first of these GPUs that has an NVIDIA driver older than NVIDIA_GOOD_DRIVER, else ""."""
+    versions = [bug_report.nvidia_driver(str(g.get("name", ""))) for g in gpus]
+    return next((v for v in versions if v and float(v) < float(NVIDIA_GOOD_DRIVER)), "")
 
 
 SR_PATH_LABELS = {"compatibility": "compat", "matrix": "matrix"}
@@ -1275,6 +1285,13 @@ class SrVerifyDialog(ctk.CTkToplevel):
             else:
                 why = tr(str(bad[0].get("matrix_reason", ""))) if bad else problem
                 title, text = tr("The check failed"), tr("The matrix path could not be checked ({why}).", why=why)
+
+            old = old_nvidia_driver(bad)
+            if old:  # a known bug: nothing to report until the driver is up to date
+                self._finish(tr("A graphics driver update is recommended"),
+                             tr("You can keep using this app as it is: upscaling runs in compatibility mode.\n\nA slightly faster method (matrix) seems to fail because of a bug in the NVIDIA driver ({v}). Updating to {good} or later should fix it. After that, the check runs again when you start this app.",
+                                v=old, good=NVIDIA_GOOD_DRIVER))
+                return
 
             def report():
                 self.close()
@@ -2620,6 +2637,13 @@ def run_screenshots(out_dir: Path) -> int:
                     _save_hwnd_png(ctypes.windll.user32.GetParent(dlg.winfo_id()), out / f"matrix_{state or 'running'}.png")
                     dlg.close()
                 app.cfg["sr_path"] = "compat"
+                real, bug_report.nvidia_driver = bug_report.nvidia_driver, lambda name: "616.92"
+                for state, reason in (("wrong", SAMPLE_WRONG), ("failed", "no answer in time")):
+                    dlg = play(state, reason)
+                    _pump(app, 0.3)
+                    _save_hwnd_png(ctypes.windll.user32.GetParent(dlg.winfo_id()), out / f"matrix_{state}_old_driver.png")
+                    dlg.close()
+                bug_report.nvidia_driver = real
                 real, globals()["_is_process_running"] = _is_process_running, lambda name: True
                 dlg = play("ok")
                 _pump(app, 0.3)
@@ -2743,6 +2767,15 @@ def run_selftest() -> int:
                 else:
                     dlg.close()
                 assert app._sr_verify is None
+            real = bug_report.nvidia_driver
+            for version, old in (("616.92", True), ("621.46", True), ("621.47", False), ("630.10", False), ("", False)):
+                bug_report.nvidia_driver = lambda name, v=version: v
+                for state in ("wrong", "failed"):
+                    dlg = play(state, SAMPLE_WRONG)
+                    assert (NVIDIA_GOOD_DRIVER in dlg.lbl_text.cget("text")) == old and saved("sr_path") == "compat"
+                    assert len(dlg.buttons.winfo_children()) == (1 if old else 2)
+                    dlg.close()
+            bug_report.nvidia_driver = real
             dlg = play(None)
             check = dlg.check
             dlg.close()
