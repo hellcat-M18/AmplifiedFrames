@@ -123,6 +123,9 @@ JA = {
     "The matrix path could not be checked ({why}).": "行列命令を検証できませんでした（{why}）。",
     "Please report it on GitHub, so that we can look into it. Report Bug fills in what the check found.":
         "原因を調べるため、GitHub の Issue で報告をお願いします。\n「不具合を報告」を押すと、検証結果が入った報告画面が開きます。",
+    "A graphics driver update is recommended": "ドライバの更新をおすすめします",
+    "You can keep using this app as it is: upscaling runs in compatibility mode.\n\nA slightly faster method (matrix) seems to fail because of a bug in the NVIDIA driver ({v}). Updating to {good} or later should fix it. After that, the check runs again when you start this app.":
+        "このままでも使えます（アップスケールは互換モードで動きます）。\n\n少し速い計算方法（matrix）は、NVIDIA ドライバ（{v}）の\n不具合のため使えないようです。\n{good} 以降に更新すると直る見込みです。\n更新後に本ソフトを起動すると、もう一度検証します。",
     "Not faster on this GPU": "この GPU では速くなりません",
     "The matrix path works, but takes {m} ms against {c} ms in compatibility mode.":
         "行列命令は動きますが、処理時間は {m} ms で、互換モードの {c} ms より速くありません。",
