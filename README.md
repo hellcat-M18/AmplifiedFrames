@@ -88,7 +88,7 @@ GPU で使える機能は設定タブの「GPU の対応状況」に出ます。
 
 ### VRChat の推奨設定
 
-描画設定は**普段使っているもののままで、MSAA だけ無効**にしてください（Graphics 設定の Multisample Antialiasing を Disabled）。アンチエイリアスはアップスケール（VASS）が受け持つので、MSAA に使っていた GPU の負荷を減らせます。アップスケールを切って使うときは、MSAA を元に戻してください。
+描画設定は**普段使っているもののままで、MSAA だけ無効**にしたものを推奨します（Graphics 設定の Multisample Antialiasing を Disabled）。アンチエイリアスはアップスケール（VASS）が受け持つので、MSAA に使っていた GPU の負荷を減らせます。アップスケールを切って使うときは、MSAA を元に戻してください。
 
 ### 元に戻す
 
