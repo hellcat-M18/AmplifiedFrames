@@ -50,6 +50,7 @@ _DIST_CANDIDATES = [
 ]
 PROXY_DRIVER_DIR = next((p for p in _DIST_CANDIDATES if p.exists()), _DIST_CANDIDATES[1])
 REAL_VD_DRIVER_DIR = Path(r"C:\Program Files\Virtual Desktop Streamer\OpenVRDriver")
+REAL_PICO_DRIVER_DIR = Path(r"C:\Program Files\PICO Connect\openvr_driver")
 
 LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
 OPENVR_PATHS = LOCAL_APPDATA / "openvr" / "openvrpaths.vrpath"
@@ -827,7 +828,7 @@ def switch_driver_registration(enable_proxy: bool) -> tuple[bool, str]:
     if not any(norm_path_str(x) == real_n for x in cleaned) and REAL_VD_DRIVER_DIR.exists():
         cleaned.append(str(REAL_VD_DRIVER_DIR))
     if enable_proxy:
-        cleaned.append(str(PROXY_DRIVER_DIR))
+        cleaned.insert(0, str(PROXY_DRIVER_DIR))
     data["external_drivers"] = cleaned
 
     tmp = OPENVR_PATHS.with_suffix(".vrpath.tmp")
@@ -845,7 +846,7 @@ def auto_register_driver(cfg: dict) -> tuple[str, str]:
         return "unchanged", ""
     if not OPENVR_PATHS.exists():
         return "blocked", N_("SteamVR was not found. Start SteamVR once, then start this app again.")
-    if not REAL_VD_DRIVER_DIR.exists():
+    if not REAL_VD_DRIVER_DIR.exists() and not REAL_PICO_DRIVER_DIR.exists():
         return "blocked", N_("Virtual Desktop Streamer was not found. Install it, then start this app again.")
     try:
         data = json.loads(OPENVR_PATHS.read_text(encoding="utf-8"))
