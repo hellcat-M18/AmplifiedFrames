@@ -81,7 +81,7 @@ These are expectations per generation of desktop GPUs. **Only the RX 7800 XT has
 | **compatibility** only | GeForce GTX 16 | Radeon RX 5000 / 6000, RX Vega, Radeon VII | Arc A / B series |
 | Does not run (no 16-bit float in shaders) | GeForce GTX 10 and older | Radeon RX 400 / 500 | — |
 
-- Wrong results with matrix were reported on an RTX 5080 (the cause is being investigated).
+- To use matrix on a GeForce card, update the graphics driver to 621.47 or later (see [Known issues](#known-issues)).
 - On the Radeon RX 6000 and older and on Intel Arc, the driver may report support for matrix instructions, but there is no dedicated hardware or the supported matrix shapes do not fit, so matrix is not expected to work.
 - Use a recent graphics driver. An old one can lack required features even on a supported generation.
 - Running is not the same as being fast enough for VR. A slower GPU may not keep up.
@@ -105,6 +105,7 @@ See [models/README.md](models/README.md) for the terms of the weights and [DATAS
 
 ## Known issues
 
+- With NVIDIA graphics drivers of the 615 series (such as 616.92 and 617.42), matrix can give wrong results. **Update to 621.47 or later.** Users with an RTX 3060 Ti and an RTX 4090 reported that the update fixed it. The same problem was reported on an RTX 5080, where we do not know yet whether the update helps. This problem has not been reported in compatibility mode.
 - Generated frames can break up in fast motion or on fine repeating patterns.
 - With frame generation on, the picture can appear out of step with your head movement (pose mismatch). Since `v0.1.0-pre2` the driver detects this state and recovers from it by itself, but we are still checking whether that works in every case. If it stays, opening and closing the SteamVR dashboard once may clear it.
 - Frame generation is 2x only.
