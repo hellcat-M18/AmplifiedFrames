@@ -1642,7 +1642,95 @@ class ProxyDisplayComponent : public IVRDisplayComponent {
 };
 
 // ---------------------------------------------------------------------------
-// TrackedDeviceServerDriver Shim (wraps HMD added by oculus/vrlink/VD shim)
+// DirectMode_008 <-> DirectMode_009 bridge (for drivers like PICO Connect)
+// 008's SubmitLayerPerEye_t lacks flHmdPosePredictionTimeInSecondsFromNow.
+// ---------------------------------------------------------------------------
+struct SubmitLayerPerEye008_t {
+  SharedTextureHandle_t hTexture, hDepthTexture;
+  VRTextureBounds_t bounds;
+  HmdMatrix44_t mProjection;
+  HmdMatrix34_t mHmdPose;
+};
+
+class IVRDriverDirectModeComponent008 {
+ public:
+  virtual void CreateSwapTextureSet(uint32_t unPid, const IVRDriverDirectModeComponent::SwapTextureSetDesc_t* pDesc,
+                                    IVRDriverDirectModeComponent::SwapTextureSet_t* pOut) = 0;
+  virtual void DestroySwapTextureSet(SharedTextureHandle_t sharedTextureHandle) = 0;
+  virtual void DestroyAllSwapTextureSets(uint32_t unPid) = 0;
+  virtual void GetNextSwapTextureSetIndex(SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2]) = 0;
+  virtual void SubmitLayer(const SubmitLayerPerEye008_t (&perEye)[2]) = 0;
+  virtual void Present(SharedTextureHandle_t syncTexture) = 0;
+  virtual void PostPresent(const IVRDriverDirectModeComponent::Throttling_t* pThrottling) = 0;
+  virtual void GetFrameTiming(DriverDirectMode_FrameTiming* pFrameTiming) = 0;
+};
+
+class RealDirectMode008As009 : public IVRDriverDirectModeComponent {
+ public:
+  explicit RealDirectMode008As009(IVRDriverDirectModeComponent008* real008) : real_(real008) {}
+  void CreateSwapTextureSet(uint32_t unPid, const SwapTextureSetDesc_t* pDesc, SwapTextureSet_t* pOut) override {
+    real_->CreateSwapTextureSet(unPid, pDesc, pOut);
+  }
+  void DestroySwapTextureSet(SharedTextureHandle_t h) override { real_->DestroySwapTextureSet(h); }
+  void DestroyAllSwapTextureSets(uint32_t unPid) override { real_->DestroyAllSwapTextureSets(unPid); }
+  void GetNextSwapTextureSetIndex(SharedTextureHandle_t h[2], uint32_t (*pIndices)[2]) override {
+    real_->GetNextSwapTextureSetIndex(h, pIndices);
+  }
+  void SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) override {
+    SubmitLayerPerEye008_t e008[2];
+    for (int i = 0; i < 2; i++) {
+      e008[i].hTexture = perEye[i].hTexture;
+      e008[i].hDepthTexture = perEye[i].hDepthTexture;
+      e008[i].bounds = perEye[i].bounds;
+      e008[i].mProjection = perEye[i].mProjection;
+      e008[i].mHmdPose = perEye[i].mHmdPose;
+    }
+    real_->SubmitLayer(e008);
+  }
+  void Present(SharedTextureHandle_t syncTexture) override { real_->Present(syncTexture); }
+  void PostPresent(const Throttling_t* pThrottling) override { real_->PostPresent(pThrottling); }
+  void GetFrameTiming(DriverDirectMode_FrameTiming* pFrameTiming) override { real_->GetFrameTiming(pFrameTiming); }
+
+ private:
+  IVRDriverDirectModeComponent008* real_;
+};
+
+class ExposeDirectMode008 : public IVRDriverDirectModeComponent008 {
+ public:
+  explicit ExposeDirectMode008(ProxyDirectModeComponent* proxy) : proxy_(proxy) {}
+  void CreateSwapTextureSet(uint32_t unPid, const IVRDriverDirectModeComponent::SwapTextureSetDesc_t* pDesc,
+                            IVRDriverDirectModeComponent::SwapTextureSet_t* pOut) override {
+    proxy_->CreateSwapTextureSet(unPid, pDesc, pOut);
+  }
+  void DestroySwapTextureSet(SharedTextureHandle_t h) override { proxy_->DestroySwapTextureSet(h); }
+  void DestroyAllSwapTextureSets(uint32_t unPid) override { proxy_->DestroyAllSwapTextureSets(unPid); }
+  void GetNextSwapTextureSetIndex(SharedTextureHandle_t h[2], uint32_t (*pIndices)[2]) override {
+    proxy_->GetNextSwapTextureSetIndex(h, pIndices);
+  }
+  void SubmitLayer(const SubmitLayerPerEye008_t (&perEye)[2]) override {
+    IVRDriverDirectModeComponent::SubmitLayerPerEye_t e009[2]{};
+    for (int i = 0; i < 2; i++) {
+      e009[i].hTexture = perEye[i].hTexture;
+      e009[i].hDepthTexture = perEye[i].hDepthTexture;
+      e009[i].bounds = perEye[i].bounds;
+      e009[i].mProjection = perEye[i].mProjection;
+      e009[i].mHmdPose = perEye[i].mHmdPose;
+      e009[i].flHmdPosePredictionTimeInSecondsFromNow = 0.0f;
+    }
+    proxy_->SubmitLayer(e009);
+  }
+  void Present(SharedTextureHandle_t syncTexture) override { proxy_->Present(syncTexture); }
+  void PostPresent(const IVRDriverDirectModeComponent::Throttling_t* pThrottling) override {
+    proxy_->PostPresent(pThrottling);
+  }
+  void GetFrameTiming(DriverDirectMode_FrameTiming* pFrameTiming) override { proxy_->GetFrameTiming(pFrameTiming); }
+
+ private:
+  ProxyDirectModeComponent* proxy_;
+};
+
+// ---------------------------------------------------------------------------
+// TrackedDeviceServerDriver Shim (wraps HMD added by oculus/vrlink/VD/PICO)
 // ---------------------------------------------------------------------------
 class ShimTrackedDeviceServerDriver : public ITrackedDeviceServerDriver {
  public:
@@ -1671,11 +1759,20 @@ class ShimTrackedDeviceServerDriver : public ITrackedDeviceServerDriver {
       if (!directMode_) directMode_ = std::make_unique<ProxyDirectModeComponent>((IVRDriverDirectModeComponent*)comp);
       return directMode_.get();
     }
+    if (strcmp(pchComponentNameAndVersion, "IVRDriverDirectModeComponent_008") == 0) {
+      if (!expose008_) {
+        real008As009_ = std::make_unique<RealDirectMode008As009>((IVRDriverDirectModeComponent008*)comp);
+        directMode_ = std::make_unique<ProxyDirectModeComponent>(real008As009_.get());
+        expose008_ = std::make_unique<ExposeDirectMode008>(directMode_.get());
+      }
+      return expose008_.get();
+    }
     if (strcmp(pchComponentNameAndVersion, IVRVirtualDisplay_Version) == 0) {
       if (!virtDisplay_) virtDisplay_ = std::make_unique<ProxyVirtualDisplay>((IVRVirtualDisplay*)comp);
       return virtDisplay_.get();
     }
-    if (strcmp(pchComponentNameAndVersion, IVRDisplayComponent_Version) == 0) {
+    if (strcmp(pchComponentNameAndVersion, IVRDisplayComponent_Version) == 0 ||
+        strcmp(pchComponentNameAndVersion, "IVRDisplayComponent_002") == 0) {
       if (!displayComp_) displayComp_ = std::make_unique<ProxyDisplayComponent>((IVRDisplayComponent*)comp);
       return displayComp_.get();
     }
@@ -1690,7 +1787,9 @@ class ShimTrackedDeviceServerDriver : public ITrackedDeviceServerDriver {
  private:
   ITrackedDeviceServerDriver* real_;
   std::string serial_;
+  std::unique_ptr<RealDirectMode008As009> real008As009_;
   std::unique_ptr<ProxyDirectModeComponent> directMode_;
+  std::unique_ptr<ExposeDirectMode008> expose008_;
   std::unique_ptr<ProxyVirtualDisplay> virtDisplay_;
   std::unique_ptr<ProxyDisplayComponent> displayComp_;
 };

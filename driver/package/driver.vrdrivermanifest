@@ -1,6 +1,8 @@
 {
 	"alwaysActivate": true,
 	"name": "amplified_frames",
-	"directory": "",
-	"resourceOnly": false
+	"redirectsDisplay": true,
+	"hmd_presence": [
+		"*.*"
+	]
 }

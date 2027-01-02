@@ -66,7 +66,9 @@ target_include_directories(amplified_driver PRIVATE ${OPENVR_DIR}/headers)
 target_link_libraries(amplified_driver af_engine af_vk_sr d3d11 d3d12 dxgi d3dcompiler)
 add_custom_command(TARGET amplified_driver POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DRIVER}/bin/win64"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DRIVER}/resources/settings"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/driver/package/driver.vrdrivermanifest "${DIST_DRIVER}/driver.vrdrivermanifest"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/driver/package/resources/settings/default.vrsettings "${DIST_DRIVER}/resources/settings/default.vrsettings"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:amplified_driver> "${DIST_DRIVER}/bin/win64/driver_amplified_frames.dll"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SDK_BIN}/dxcompiler.dll ${SDK_BIN}/dxil.dll "${DIST_DRIVER}/bin/win64"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${AF_VK_SPV}" "${DIST_DRIVER}/bin/win64/kern_vk_spv"

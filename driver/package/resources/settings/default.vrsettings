@@ -1,0 +1,6 @@
+{
+	"driver_amplified_frames": {
+		"enable": true,
+		"loadPriority": 2000
+	}
+}
